@@ -376,22 +376,37 @@ def _matching_active_ids(holder: StoreHolder, conn, session_id: str, message: di
 
 def _held_row_matches(
     holder: StoreHolder, conn, session_id: str, message: dict[str, Any], claimed: set[int],
+    watermark: Optional[int], persisted: bool,
 ) -> Optional[list[int]]:
-    """Unclaimed active rows equal to *message*, narrowed to the one its ``message_uid`` names; None when stale.
+    """The one row *message* can be, ``[]`` when it names none safely, None when that is ambiguous.
 
-    Equal text alone cannot tell a repeated exchange, or an older copy another dict already names,
-    from the held row. The uid only picks among rows whose role and text equal the dict: when it
-    names an active row that no longer does (rewritten, re-roled), the dict is stale and proves nothing.
+    A row is a candidate only if it is active at or below the watermark (all the compressor saw)
+    and its stored uid does not contradict the dict's. The uid wins first: a live row it names is
+    the dict's when it still holds the dict's payload or another dict already claimed it, and a
+    uid that only names rows that left active history names nothing to archive. Otherwise equal
+    text decides, with rows another dict already claimed taken out only to break a tie, so a fresh
+    uid or a stale dict never claims a different occurrence, and a duplicate of a claimed dict is a
+    no-op rather than an abandoned proof.
     """
-    matches = [row_id for row_id in _matching_active_ids(holder, conn, session_id, message)
-               if row_id not in claimed]
     uid = message_uid_or_none(message)
-    named = [int(row["id"]) for row in conn.execute(
-        "SELECT id FROM messages WHERE session_id = ? AND active = 1 AND message_uid = ? LIMIT 2",
-        (session_id, uid)).fetchall()] if uid else []
-    if len(named) != 1:
-        return matches
-    return named if named[0] in matches else None
+    if uid:
+        named = conn.execute("SELECT * FROM messages WHERE session_id = ? AND message_uid = ?",
+                             (session_id, uid)).fetchall()
+        live = [row for row in named if row["active"] and (watermark is None or row["id"] <= watermark)]
+        if len(live) == 1 and (int(live[0]["id"]) in claimed or _same_payload(live[0], message)):
+            return [int(live[0]["id"])]
+        if not live and any(not row["active"] for row in named):
+            return []
+    text = [row_id for row_id in _matching_active_ids(holder, conn, session_id, message)
+            if watermark is None or row_id <= watermark]
+    uids = {int(row["id"]): row[MESSAGE_UID] for row in conn.execute(
+        f"SELECT id, message_uid FROM messages WHERE id IN ({_placeholders(text)})", text)} if uid and text else {}
+    open_rows = [row_id for row_id in text if row_id not in claimed and uids.get(row_id) in (None, "", uid)]
+    if len(open_rows) > 1:
+        return None
+    if open_rows or claimed.intersection(text):
+        return open_rows
+    return None if persisted else []
 
 
 def _matching_retired_ids(
@@ -507,7 +522,8 @@ def _proved_coverage(
 
     proved = [int(row_id) for row_id in covered_ids if isinstance(row_id, int) and row_id > 0]
     merged_away: set[int] = set()
-    for message in unresolved_held or ():
+    # Dicts that carry a uid name their rows first, so a pre-uid dict of the same text sees only what is left.
+    for message in sorted(unresolved_held or (), key=lambda m: not (isinstance(m, dict) and message_uid_or_none(m))):
         if not isinstance(message, dict):
             continue
         if message.get(RETIRED_ROW):
@@ -530,9 +546,9 @@ def _proved_coverage(
         run = _merged_user_run(holder, conn, session_id, message, watermark)
         if run is None or (message.get(MERGED_DURABLE_ROWS) and not run):
             return None
-        matches = [] if run else _held_row_matches(holder, conn, session_id, message, set(proved))
-        if matches is None or len(matches) > 1 or (
-                message.get(_DB_PERSISTED_MARKER) and len(matches) != 1 and not run):
+        matches = [] if run else _held_row_matches(
+            holder, conn, session_id, message, set(proved), watermark, bool(message.get(_DB_PERSISTED_MARKER)))
+        if matches is None:
             return None
         proved.extend(matches or run)
         merged_away.update(set(run[1:]) - set(message.get(ABSORBED_ROW_IDS) or ()))

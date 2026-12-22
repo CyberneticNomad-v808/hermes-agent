@@ -71,13 +71,25 @@ def _matching_active_ids(active: Sequence[_StoredRow], held: HeldMessage) -> lis
     return [row.id for row in active if row.message.role == held.role and row.message.content == stored]
 
 
-def _held_row_matches(active: Sequence[_StoredRow], held: HeldMessage, claimed: set[int]) -> Optional[list[int]]:
-    """Unclaimed equal rows, narrowed to the one the held ``message_uid`` names (``coverage._held_row_matches``); None when that row's role or text differs."""
-    matches = [row_id for row_id in _matching_active_ids(active, held) if row_id not in claimed]
-    named = [row.id for row in active if held.message_uid and row.message.message_uid == held.message_uid]
-    if len(named) != 1:
-        return matches
-    return named if named[0] in matches else None
+def _held_row_matches(rows: Sequence[_StoredRow], held: HeldMessage, claimed: set[int], floor: Optional[int]) -> Optional[list[int]]:
+    """The one row a held message can be (``coverage._held_row_matches``): ``[]`` when it names none safely, None when ambiguous. Candidates are active at or below ``floor`` with no contradicting uid; a uid-named live row is the message's when its identity still equals it or it is already claimed, a uid naming only rows that left active history names nothing, and otherwise equal text decides, claimed rows only breaking a tie."""
+    active = [row for row in rows if row.visibility is RowVisibility.ACTIVE]
+    if held.message_uid:
+        named = [row for row in rows if row.message.message_uid == held.message_uid]
+        live = [row for row in named if row.visibility is RowVisibility.ACTIVE and (floor is None or row.id <= floor)]
+        if len(live) == 1 and (live[0].id in claimed or _stored_identity(live[0]) == _held_identity(held)):
+            return [live[0].id]
+        if not live and any(row.visibility is not RowVisibility.ACTIVE for row in named):
+            return []
+    by_id = {row.id: row for row in active}
+    text = [row_id for row_id in _matching_active_ids(active, held) if floor is None or row_id <= floor]
+    open_rows = [row_id for row_id in text if row_id not in claimed
+                 and (not held.message_uid or not by_id[row_id].message.message_uid or by_id[row_id].message.message_uid == held.message_uid)]
+    if len(open_rows) > 1:
+        return None
+    if open_rows or claimed.intersection(text):
+        return open_rows
+    return None if held.persisted else []
 
 
 def _retired_matches(active: Sequence[_StoredRow], retired: HeldMessage, floor: Optional[int]) -> list[int]:
@@ -129,13 +141,14 @@ def _merged_run(active: Sequence[_StoredRow], held: HeldMessage, floor: Optional
     return runs[0] if runs else []
 
 
-def _proved_ids(active: Sequence[_StoredRow], coverage: Optional[HeldCoverage], floor: Optional[int]) -> Optional[tuple[list[int], set[int]]]:
-    """``(ids a coverage proof archives as summarized, ids merged into another held message)`` (``SessionCoverageMixin._proved_coverage``), or None to fall back to the watermark: a persisted held message that names no single row, any ambiguous one, a retired row that matches no single row and a merged message whose run cannot be named abandon the proof. A message that records its own row is named by that record alone."""
+def _proved_ids(rows: Sequence[_StoredRow], coverage: Optional[HeldCoverage], floor: Optional[int]) -> Optional[tuple[list[int], set[int]]]:
+    """``(ids a coverage proof archives as summarized, ids merged into another held message)`` (``SessionCoverageMixin._proved_coverage``) over the transcript's *rows*, or None to fall back to the watermark: a persisted held message that names no row, any ambiguous one, a retired row that matches no single row and a merged message whose run cannot be named abandon the proof. A message that records its own row is named by that record alone; messages that carry a uid are named first."""
     if coverage is None:
         return None
+    active = [row for row in rows if row.visibility is RowVisibility.ACTIVE]
     proved = [int(i) for i in coverage.covered_ids]
     merged_away: set[int] = set()
-    for held in coverage.unresolved:
+    for held in sorted(coverage.unresolved, key=lambda h: not h.message_uid):
         if held.retired_row:
             matches = _retired_matches(active, held, floor)
             if len(matches) != 1:
@@ -149,8 +162,8 @@ def _proved_ids(active: Sequence[_StoredRow], coverage: Optional[HeldCoverage], 
         run = _merged_run(active, held, floor)
         if held.merged_durable_rows and not run:
             return None
-        matches = [] if run else _held_row_matches(active, held, set(proved))
-        if matches is None or len(matches) > 1 or (held.persisted and len(matches) != 1 and not run):
+        matches = [] if run else _held_row_matches(rows, held, set(proved), floor)
+        if matches is None:
             return None
         proved.extend(matches or run or ())
         merged_away.update(set((run or [])[1:]) - {int(i) for i in held.absorbed_row_ids})
@@ -401,7 +414,7 @@ class MessageCompactMixin(MessageBase):
                 self._require_session(scope, session_id)
             active = transcript.active()
             floor = None if watermark is None else int(watermark.last_active or 0)
-            superseded, tail = _superseded(active, replacement, carried_tail_count, _carried_ids(active, carried), _proved_ids(active, coverage, floor), watermark)
+            superseded, tail = _superseded(active, replacement, carried_tail_count, _carried_ids(active, carried), _proved_ids(transcript.rows, coverage, floor), watermark)
             for row in active:
                 row.visibility = RowVisibility.REWOUND if row.id in superseded else RowVisibility.COMPACTION_ARCHIVED
             inserted = insert_rows(self._ns(scope), transcript, replacement)

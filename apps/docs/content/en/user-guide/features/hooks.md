@@ -828,15 +828,15 @@ def my_callback(session_id: str, user_message: str, assistant_response: str,
 
 | Key | Type | Meaning |
 |-----|------|---------|
-| `tool_iterations_since_skill_review` | `int` | Agent-loop iterations since the last skill review or `skill_manage` call (the value the trigger compared; it resets after the hook once the due review is scheduled, or at once when Hermes forks no review for this agent) |
-| `user_turns_since_memory_review` | `int` | User turns since the last memory review or `memory` call (already reset to `0` on a turn where `memory_review_due`) |
+| `tool_iterations_since_skill_review` | `int` | Agent-loop iterations since the last skill review or successful `skill_manage` call (the value the trigger compared; it resets after the hook when `skill_review_due`) |
+| `user_turns_since_memory_review` | `int` | User turns since the last memory review or successful `memory` call (already reset to `0` on a turn where `memory_review_due`) |
 | `skill_review_due` | `bool` | The skill trigger fired this turn (`skills.creation_nudge_interval` reached and `skill_manage` available) |
 | `memory_review_due` | `bool` | The memory trigger fired this turn (`memory.nudge_interval` reached, built-in memory available) |
 | `background_review_enabled` | `bool` | A due trigger actually forks the review: `auxiliary.background_review.enabled`, not a cron run, not a subagent |
 | `skill_nudge_interval` | `int` | `skills.creation_nudge_interval` (0 = off) |
 | `memory_nudge_interval` | `int` | `memory.nudge_interval` (0 = off) |
 
-Hermes forks its review when `background_review_enabled and (skill_review_due or memory_review_due)`. The mapping is shared by every callback and cannot be modified.
+Hermes forks its review when `background_review_enabled and (skill_review_due or memory_review_due)`. Each due point is reported once: if Hermes cannot start that review on the due turn (another hook vetoed the turn, the fork failed to start), it retries on the next completed turn without raising the flag again. The mapping is shared by every callback and cannot be modified.
 
 ```python
 def on_post_llm_call(review_signals=None, side_question_token=None, **kwargs):

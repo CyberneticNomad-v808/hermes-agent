@@ -9,7 +9,7 @@ from dataclasses import asdict
 
 from persistence.authority.vocabulary import admission_fingerprint
 from gateway.session_persistence import authority_persistence
-from persistence.core.errors import AuthorityRefusal
+from persistence.core.errors import AuthorityRefusal, HeldRowRewritten
 
 _SCOPE = {'profile_id', 'session_id', 'execution_id', 'generation', 'pid', 'birth', 'secret'}
 
@@ -30,6 +30,12 @@ def persist_tracked(persistence, key, **kwargs):
         _IN_FLIGHT.add(key)
     try:
         return persistence.worker_executions.persist_operation(**kwargs)
+    except HeldRowRewritten as exc:
+        # This conflict left the owner's transaction without consuming its sequence. Unlike a
+        # missing reply, it is safe for the worker to retire this archive and release its lease.
+        if kwargs.get('operation') != 'compression.archive':
+            raise
+        raise AuthorityRefusal('stale_compaction') from exc
     finally:
         with _IN_FLIGHT_LOCK:
             _IN_FLIGHT.discard(key)

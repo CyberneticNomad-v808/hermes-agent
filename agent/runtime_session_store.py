@@ -547,7 +547,10 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
                     self.journal = candidate
                     results.append(result)
             except Exception as exc:
-                if str(exc) == 'receipt_result_too_large' and len(self.journal['pending']) == 1:
+                pending = self.journal['pending']
+                stale = (type(exc) is WorkerPersistenceError and str(exc) == 'stale_compaction'
+                         and len(pending) == 1 and pending[0]['operation'] == 'compression.archive')
+                if len(pending) == 1 and (stale or str(exc) == 'receipt_result_too_large'):
                     # The owner refused before committing (its sequence is not consumed): the entry
                     # can never be answered, so it leaves the journal instead of being resent forever.
                     # A refused prune is released (the original transcript stays); any other write
@@ -560,7 +563,7 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
                     if refused['operation'] in _CAPACITY_RELEASABLE:
                         self.failure = None
                         self._failure_retryable = False
-                        raise WorkerPersistenceError('receipt_result_too_large') from exc
+                        raise WorkerPersistenceError(str(exc)) from exc
                 self._record_failure(exc)
                 raise
             self.failure = None

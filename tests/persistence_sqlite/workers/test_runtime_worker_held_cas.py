@@ -52,3 +52,32 @@ def test_slim_held_rows_still_refuse_a_rewritten_row(worker):
         store.archive_and_compact('owned', [dict(m) for m in live], held_for_cas=live)
     rows = get_messages_as_conversation(persistence.holder(), 'owned')
     assert [m['content'] for m in rows] == ['question', 'answer', 'next']
+
+
+def test_stale_archive_releases_the_journal_and_lease(worker):
+    from agent.runtime_session_store import WorkerPersistenceError
+    from gateway.session_worker import persist_tracked
+    from persistence.core.errors import AuthorityRefusal
+
+    persistence, store = worker
+
+    def rpc(method, **params):
+        try:
+            return persist_tracked(persistence, ('fixture', 'worker', 0, params['sequence']), **params)
+        except AuthorityRefusal as exc:
+            raise WorkerPersistenceError(exc.reason) from exc
+
+    store.rpc = rpc
+    _flushed(store, 'answer')
+    held = store.get_messages_as_conversation('owned', repair_alternation=True)
+    store.archive_and_compact('owned', [{'role': 'user', 'content': 'first summary'}])
+    assert store.try_acquire_compression_lock('owned', 'second')
+    seq = store.journal['next_sequence']
+    with pytest.raises(WorkerPersistenceError, match='stale_compaction'):
+        store.archive_and_compact('owned', [{'role': 'user', 'content': 'stale summary'}],
+                                  lock_holder='second', covered_ids=[], unresolved_held=held)
+    assert store.failure is None and not store.journal['pending'] and store.journal['next_sequence'] == seq
+    store.release_compression_lock('owned', 'second')
+    assert store.get_compression_lock_holder('owned') is None
+    store.append_messages_batch('owned', [{'role': 'assistant', 'content': 'still writable'}])
+    assert [m['content'] for m in store.get_messages_as_conversation('owned')] == ['first summary', 'still writable']

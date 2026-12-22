@@ -787,7 +787,7 @@ def _archive_named_rows(
     compacted transcript, then clone them so they stay live and searchable once each.
     """
     from persistence.sqlite.conversation._store.coverage import (
-        _named_row_plan, _resolve_carried_row_ids,
+        _named_row_plan, _resolve_carried_row_ids, _retire_inserted_switches,
     )
     active_ids = [int(row["id"]) for row in conn.execute(_ACTIVE_IDS_SQL, (session_id,)).fetchall()]
     covered_set = set(covered)
@@ -810,11 +810,7 @@ def _archive_named_rows(
     newest_before = conn.execute("SELECT COALESCE(MAX(id), 0) FROM messages").fetchone()[0] if pivot_superseded else 0
     inserted, tool_calls_total = _insert_message_rows(
         holder, conn, session_id, compacted_messages, originals=originals)
-    if pivot_superseded:
-        # The unseen switch, cloned below, replaces the carried marker exactly as a switch after the commit would.
-        inserted -= conn.execute(
-            "UPDATE messages SET active = 0 WHERE session_id = ? AND id > ? AND display_kind = 'model_switch' AND active = 1",
-            (session_id, newest_before)).rowcount
+    inserted -= _retire_inserted_switches(conn, session_id, newest_before) if pivot_superseded else 0
     if clone_ids:
         _ids, unseen_tool_calls = _tail_rows_after_watermark(holder,
             conn,
@@ -889,8 +885,8 @@ def _archive_and_compact_on_conn(
     and the worker/canonical-mutation verbs share this one body so they cannot drift."""
     from persistence.sqlite._state.errors import SessionCompressionInProgressError
     from persistence.sqlite.conversation._store.coverage import (
-        _carried_tail_ids, _carried_tail_slots, _proved_coverage, _resolve_carried_row_ids, _uncounted_merged_rows,
-        refuse_stale_replacements,
+        _carried_tail_ids, _carried_tail_slots, _newer_live_switch, _proved_coverage, _resolve_carried_row_ids,
+        _retire_inserted_switches, _uncounted_merged_rows, refuse_stale_replacements,
     )
     from persistence.sqlite.conversation._store.prune_rewrite import held_row_mismatches
     from persistence.sqlite.conversation._store.sessions import _merge_model_config_json
@@ -927,6 +923,9 @@ def _archive_and_compact_on_conn(
     tail_ids: list[int] = [] if watermark is None else [int(row["id"]) for row in conn.execute(
         "SELECT id FROM messages WHERE session_id = ? AND active = 1 AND id > ? ORDER BY id",
         (session_id, int(watermark))).fetchall()]
+    # A live switch newer than the carried one stays live after the set even below the watermark; the carried slot has no original.
+    newer_switch, yielding = _newer_live_switch(conn, session_id, compacted_messages)
+    tail_ids = sorted({*tail_ids, newer_switch}) if newer_switch is not None else tail_ids
     # A concurrent-tail row the compacted set already carries is superseded by that copy, not
     # cloned beside it (#137197); its carried dict then has no original below the watermark.
     carried_tail, weak_claims = _carried_tail_ids(holder, conn, tail_ids, compacted_messages)
@@ -934,7 +933,8 @@ def _archive_and_compact_on_conn(
     _ids, tail_tool_calls = ([], 0) if not clone_ids else _tail_rows_after_watermark(holder,
         conn, f"SELECT id, tool_calls FROM messages WHERE id IN ({_placeholders(clone_ids)}) ORDER BY id",
         tuple(clone_ids))
-    tail_below = tail_count - _carried_tail_slots(carried_tail, len(compacted_messages), tail_count)
+    tail_below = tail_count - _carried_tail_slots(carried_tail, len(compacted_messages), tail_count) - sum(
+        1 for index in yielding if tail_count > 0 and index >= len(compacted_messages) - tail_count)
     # Rewind targets sit AT/BELOW the watermark (all the compressor saw); unbounded, a
     # concurrent append would steal a LIMIT slot.
     rewind_ids: list[int] = _resolve_carried_row_ids(holder,
@@ -942,9 +942,9 @@ def _archive_and_compact_on_conn(
     if tail_below > 0:
         bound = watermark is not None
         rewind_ids += [int(row["id"]) for row in conn.execute(
-            f"SELECT id FROM messages WHERE session_id = ? AND active = 1{' AND id <= ?' if bound else ''} "
+            f"SELECT id FROM messages WHERE session_id = ? AND active = 1 AND id != ?{' AND id <= ?' if bound else ''} "
             "ORDER BY id DESC LIMIT ?",
-            (session_id, *((int(watermark),) if bound else ()),
+            (session_id, newer_switch or 0, *((int(watermark),) if bound else ()),
              int(tail_below) + _uncounted_merged_rows(compacted_messages[-int(tail_count):]))).fetchall()]
     # A weak claim (a rewritten carry naming the row) is archived as compacted history, never rewound out of display.
     rewind_ids += [row_id for row_id in tail_ids if row_id not in weak_claims]
@@ -959,8 +959,10 @@ def _archive_and_compact_on_conn(
     else:
         conn.execute(_ARCHIVE_ACTIVE_SQL, (session_id,))
     _stamp_compaction_summary_timestamps(compacted_messages, last_summarised_ts, _min_timestamp(conn, clone_ids))
+    newest_before = conn.execute("SELECT COALESCE(MAX(id), 0) FROM messages").fetchone()[0] if yielding else 0
     inserted, tool_calls_total = _insert_message_rows(
         holder, conn, session_id, compacted_messages, originals=originals)
+    inserted -= _retire_inserted_switches(conn, session_id, newest_before) if yielding else 0
     if clone_ids:
         _clone_message_rows(holder, conn, clone_ids)
         inserted += len(clone_ids)

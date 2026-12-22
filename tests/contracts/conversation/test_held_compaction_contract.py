@@ -185,6 +185,23 @@ def test_a_named_proof_publishes_only_the_unseen_model_switch(backend, scope_a):
     assert (totals(backend, scope_a, SESSION)).message_count == 2
 
 
+@pytest.mark.parametrize("switched", ["before_watermark", "during_summary"])
+def test_the_watermark_path_publishes_only_the_newer_model_switch(backend, scope_a, switched):
+    repo = backend.open(scope_a).messages
+    *_rows, old = _seed(repo, _msg("Q", 1), _msg("A", 2, "assistant"), _msg("old pivot", 3, display_kind="model_switch"))
+    watermark = repo.active_watermark(SESSION)
+    repo.deactivate_messages_by_display_kind(SESSION, "model_switch")  # another surface switched models
+    repo.append(SESSION, _msg("new pivot", 4, display_kind="model_switch"))
+    watermark = repo.active_watermark(SESSION) if switched == "before_watermark" else watermark
+    # The carried pivot names its row, which the other switch deactivated: the live switch is the newer one, so it
+    # stays live after the replacement whether or not the watermark covers it, and the carried copy does not.
+    repo.compact(SESSION, [_msg("S", 5, "assistant"), _msg("old pivot", 3, display_kind="model_switch",
+                                                            repair_target=old.id, message_uid=old.message_uid)],
+                 watermark=watermark, carried_tail_count=1)
+    assert _live(repo) == [("assistant", "S"), ("user", "new pivot")]
+    assert (totals(backend, scope_a, SESSION)).message_count == 2
+
+
 def test_compaction_returns_the_ids_its_replacement_rows_received(backend, scope_a):
     repo = backend.open(scope_a).messages
     before = {r.id for r in _seed(repo, _msg("one", 0), _msg("two", 1, "assistant"))}

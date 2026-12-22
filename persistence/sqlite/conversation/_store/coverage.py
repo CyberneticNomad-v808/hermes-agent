@@ -617,6 +617,34 @@ def _uncounted_merged_rows(tail: list[dict[str, Any]]) -> int:
         if isinstance(message, dict) and not isinstance(message.get("_row_id"), int))
 
 
+def _newer_live_switch(conn, session_id: str, compacted_messages: list[dict[str, Any]]) -> tuple[Optional[int], set[int]]:
+    """The live model switch newer than the one *compacted_messages* carry, with the carrying dicts' indexes.
+
+    A switch deactivates the markers before it (``deactivate_messages_by_display_kind``), so when every carried
+    switch names its row (``_row_id`` or uid) and none of those names the live switch, the live one landed after
+    the load: the watermark path keeps it live after the compacted set, below the watermark too, and the carried
+    copy yields to it as in ``_named_row_plan``. An unnamed carried switch is never matched by text: ``(None, ...)``.
+    """
+    carried = {index: message for index, message in enumerate(compacted_messages)
+               if isinstance(message, dict) and message.get("display_kind") == "model_switch"}
+    row_ids = {m.get("_row_id") for m in carried.values() if isinstance(m.get("_row_id"), int)}
+    uids = {uid for uid in map(message_uid_or_none, carried.values()) if uid is not None}
+    if not carried or not all(isinstance(m.get("_row_id"), int) or message_uid_or_none(m) for m in carried.values()):
+        return None, set()
+    live = conn.execute(f"SELECT id, {MESSAGE_UID} FROM messages WHERE session_id = ? AND active = 1 "
+                        "AND display_kind = 'model_switch' ORDER BY id DESC", (session_id,)).fetchall()
+    if not live or any(int(row["id"]) in row_ids or (row[MESSAGE_UID] or None) in uids for row in live):
+        return None, set()
+    return int(live[0]["id"]), set(carried)
+
+
+def _retire_inserted_switches(conn, session_id: str, newest_before: int) -> int:
+    """Deactivate the model switches the commit just inserted (ids above *newest_before*): the newer live switch,
+    cloned after them, replaces them exactly as a switch after the commit would. Returns how many."""
+    return conn.execute("UPDATE messages SET active = 0 WHERE session_id = ? AND id > ? "
+                        "AND display_kind = 'model_switch' AND active = 1", (session_id, newest_before)).rowcount
+
+
 def _named_row_plan(
     holder: StoreHolder, conn, session_id: str, compacted_messages: list[dict[str, Any]], unseen: list[int],
     covered_active: list[int], carried_ids: list[int], tail_count: int, merged_away: set[int],

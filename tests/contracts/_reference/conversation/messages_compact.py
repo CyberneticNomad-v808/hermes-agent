@@ -401,6 +401,19 @@ def _carried_tail_window(rows: Sequence[_StoredRow], replacement: Sequence[NewMe
     return window[::-1]
 
 
+def _newer_live_switch(active: Sequence[_StoredRow], replacement: Sequence[NewMessage]) -> tuple[Optional[_StoredRow], set[int]]:
+    """The live model switch newer than the replacement's, with the carrying indexes (``coverage._newer_live_switch``): every carried switch names its row (``repair_target`` or uid) and none names the live one, so the live one landed after the load. An unnamed carried switch is never matched by text."""
+    carried = {index: m for index, m in enumerate(replacement) if m.display_kind == "model_switch"}
+    if not carried or not all(m.repair_target is not None or m.message_uid for m in carried.values()):
+        return None, set()
+    row_ids = {int(m.repair_target) for m in carried.values() if m.repair_target is not None}
+    uids = {m.message_uid for m in carried.values() if m.message_uid}
+    live = [row for row in active if row.message.display_kind == "model_switch"]
+    if not live or any(row.id in row_ids or (row.message.message_uid or None) in uids for row in live):
+        return None, set()
+    return max(live, key=lambda row: row.id), set(carried)
+
+
 def _superseded(active: Sequence[_StoredRow], replacement: Sequence[NewMessage], replacement_tail: int, carried: list[int],
                 proved: Optional[tuple[list[int], set[int]]], watermark: Optional[Watermark]) -> tuple[set[int], list[_StoredRow]]:
     """The rows a compaction rewinds as superseded copies, and the rows it clones after the replacement (``_archive_named_rows`` with a holding proof, else the watermark split of ``_archive_and_compact_on_conn``). A tail row the replacement already carries is not cloned: it is rewound, or archived when its claim is weak, and the positional rewind of the carried tail's originals shrinks by the carried slots."""
@@ -411,15 +424,19 @@ def _superseded(active: Sequence[_StoredRow], replacement: Sequence[NewMessage],
         tail = [row for row in active if row.id not in covered]
     else:
         tail = [] if floor is None else [row for row in active if row.id > floor]
+    # Watermark path: a live switch newer than the carried one stays live after the replacement, below the floor too.
+    newer, yielding = (None, set()) if proved is not None else _newer_live_switch(active, replacement)
+    tail = sorted([*(row for row in tail if row is not newer), newer], key=lambda row: row.id) if newer is not None else tail
     claimed, weak = _carried_tail(active, tail, replacement)
-    below = replacement_tail - _carried_tail_slots(claimed, len(replacement), replacement_tail)
+    below = replacement_tail - _carried_tail_slots(claimed, len(replacement), replacement_tail) - sum(
+        1 for index in yielding if replacement_tail > 0 and index >= len(replacement) - replacement_tail)
     if proved is not None:
         carrying = set(claimed.values())
         window = [index for index in _carried_tail_window(active, replacement, replacement_tail) if index not in carrying]
         tail_ids = set(_tail_originals(active, covered_ids, [replacement[index] for index in window], proved[1])) if window else set()
         originals = [row for row in active if row.id in tail_ids]
     else:
-        bounded = [row for row in active if floor is None or row.id <= floor]
+        bounded = [row for row in active if (floor is None or row.id <= floor) and row is not newer]
         width = below + _uncounted_merged_rows(replacement[-replacement_tail:]) if below > 0 else 0
         originals = bounded[-width:] if width > 0 else []
     rewound = {*carried, *(row.id for row in originals), *(row.id for row in tail if row.id not in weak)}
@@ -484,8 +501,8 @@ class MessageCompactMixin(MessageBase):
             superseded, tail = _superseded(active, replacement, carried_tail_count, _carried_ids(active, carried), proved, watermark)
             # A model switch is a singleton (``coverage._named_row_plan``): with a holding proof, an unseen switch is
             # ordered after the replacement and supersedes the carried marker, as a switch after the commit would.
-            pivot_superseded = proved is not None and any(row.message.display_kind == "model_switch" for row in tail) and any(
-                m.display_kind == "model_switch" for m in replacement)
+            pivot_superseded = any(row.message.display_kind == "model_switch" for row in tail) and any(
+                m.display_kind == "model_switch" for m in replacement) and (proved is not None or _newer_live_switch(active, replacement)[0] is not None)
             for row in active:
                 row.visibility = RowVisibility.REWOUND if row.id in superseded else RowVisibility.COMPACTION_ARCHIVED
             inserted = insert_rows(self._ns(scope), transcript, replacement)

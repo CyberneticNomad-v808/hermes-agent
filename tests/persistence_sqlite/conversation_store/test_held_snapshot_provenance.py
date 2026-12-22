@@ -15,6 +15,7 @@ from persistence.sqlite._state.errors import HeldRowRewrittenError
 from persistence.sqlite.conversation._store.messages import (
     append_message,
     archive_and_compact,
+    deactivate_messages_by_display_kind,
     get_active_message_watermark,
     get_messages,
     get_messages_as_conversation,
@@ -132,6 +133,23 @@ def test_unresolved_model_switch_publishes_only_the_newer_pivot(backend, scope_a
     # One pivot, the newer one, on the first attempt: refusing would restore the same history and fail every retry.
     assert [row["content"] for row in live] == ["S", "new pivot"]
     assert isinstance(marker.get("_row_id"), int)  # the carried copy is stored (inactive), so no flush re-inserts it
+
+
+@pytest.mark.parametrize("switched", ["before_watermark", "during_summary"])
+def test_a_row_addressed_pivot_on_the_watermark_path_yields_to_the_newer_switch(backend, scope_a, switched):
+    store = backend.open(scope_a)
+    db = store.holder()
+    _load(db, [{"role": "user", "content": "Q"}, {"role": "assistant", "content": "A"},
+               {"role": "user", "content": "old pivot", "display_kind": "model_switch"}])
+    held = get_messages_as_conversation(db, "sid", include_row_ids=True)
+    watermark = get_active_message_watermark(db, "sid")
+    deactivate_messages_by_display_kind(db, "sid", "model_switch")  # another surface switched since
+    append_message(db, "sid", "user", "new pivot", display_kind="model_switch")
+    # The held pivot's row is inactive, so coverage falls back to the watermark. Whether or not the watermark covers
+    # the newer switch, it stays the one live pivot.
+    live = _commit(db, store, held, [{"role": "user", "content": "S"}, _fresh_compaction_message_copy(held[-1])], 1,
+                   watermark=None if switched == "before_watermark" else watermark)
+    assert [(row["content"], row.get("display_kind")) for row in live] == [("S", None), ("new pivot", "model_switch")]
 
 
 @pytest.mark.parametrize("stored_uid", ["fresh", "none", "null_stored"])

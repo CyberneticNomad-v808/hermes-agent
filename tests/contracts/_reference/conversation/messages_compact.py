@@ -71,6 +71,15 @@ def _matching_active_ids(active: Sequence[_StoredRow], held: HeldMessage) -> lis
     return [row.id for row in active if row.message.role == held.role and row.message.content == stored]
 
 
+def _held_row_matches(active: Sequence[_StoredRow], held: HeldMessage, claimed: set[int]) -> Optional[list[int]]:
+    """Unclaimed equal rows, narrowed to the one the held ``message_uid`` names (``coverage._held_row_matches``); None when that row's role or text differs."""
+    matches = [row_id for row_id in _matching_active_ids(active, held) if row_id not in claimed]
+    named = [row.id for row in active if held.message_uid and row.message.message_uid == held.message_uid]
+    if len(named) != 1:
+        return matches
+    return named if named[0] in matches else None
+
+
 def _retired_matches(active: Sequence[_StoredRow], retired: HeldMessage, floor: Optional[int]) -> list[int]:
     """Active rows equal to a row the alternation repair retired without an id (``SessionCoverageMixin._matching_retired_ids``): role, content through the load lens (empty and absent alike), tool call id and the ids of its tool calls, only at or below ``floor`` when one is given."""
     matches = []
@@ -140,8 +149,8 @@ def _proved_ids(active: Sequence[_StoredRow], coverage: Optional[HeldCoverage], 
         run = _merged_run(active, held, floor)
         if held.merged_durable_rows and not run:
             return None
-        matches = [] if run else _matching_active_ids(active, held)
-        if len(matches) > 1 or (held.persisted and len(matches) != 1 and not run):
+        matches = [] if run else _held_row_matches(active, held, set(proved))
+        if matches is None or len(matches) > 1 or (held.persisted and len(matches) != 1 and not run):
             return None
         proved.extend(matches or run or ())
         merged_away.update(set((run or [])[1:]) - {int(i) for i in held.absorbed_row_ids})

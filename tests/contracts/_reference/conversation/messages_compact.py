@@ -90,6 +90,14 @@ def _held_row_matches(rows: Sequence[_StoredRow], held: HeldMessage, claimed: se
     by_id = {row.id: row for row in active}
     text = [row_id for row_id in _matching_active_ids(active, held) if (floor is None or row_id <= floor)
             and (held.db_row_snapshot is None or held.db_row_snapshot == _row_snapshot(by_id[row_id].message))]
+    if held.db_row_snapshot is not None and not text:
+        # The load may have rewritten the text: the snapshot alone names the row, or the version is gone.
+        versions = [row for row in rows if row.message.role == held.role and _row_snapshot(row.message) == held.db_row_snapshot]
+        text = [row.id for row in versions if row.visibility is RowVisibility.ACTIVE and (floor is None or row.id <= floor)]
+        if not text:
+            if any(row.visibility is RowVisibility.COMPACTION_ARCHIVED for row in versions):
+                raise HeldRowRewritten(session_id)
+            return []
     open_rows = [row_id for row_id in text if row_id not in claimed
                  and (not held.message_uid or not by_id[row_id].message.message_uid or by_id[row_id].message.message_uid == held.message_uid)]
     if len(open_rows) > 1:

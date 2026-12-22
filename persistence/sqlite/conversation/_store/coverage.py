@@ -391,7 +391,9 @@ def _held_row_matches(
     and the commit declines (:class:`HeldRowRewrittenError`) instead of publishing a second summary.
     Otherwise equal text decides, and only for a dict that came from storage (persist marker or snapshot,
     which must then equal the row's): an unpersisted turn's text names no stored row, though repeated
-    open text still abandons the proof as ambiguous. Rows another dict
+    open text still abandons the proof as ambiguous. A snapshot no equal-text row holds (the load
+    rewrote the text) names the row holding that version; when none does, the row changed after the
+    load and names nothing, or another compaction summarized it and the commit declines. Rows another dict
     already claimed are taken out only to break a tie, so a fresh uid never claims a different
     occurrence, and a duplicate of a claimed dict is a no-op rather than an abandoned proof.
     """
@@ -418,10 +420,23 @@ def _held_row_matches(
             return []
     text = [row_id for row_id in _matching_active_ids(holder, conn, session_id, message)
             if watermark is None or row_id <= watermark]
-    if snapshot is not None and text:
+    if snapshot is not None:
         text = [int(row["id"]) for row in conn.execute(
             f"SELECT * FROM messages WHERE id IN ({_placeholders(text)})", text)
-            if transcript_row_snapshot(row) == snapshot]
+            if transcript_row_snapshot(row) == snapshot] if text else []
+        if not text:
+            # The load may have rewritten the text (stripped padding): the snapshot alone names the row.
+            versions = [row for row in conn.execute(
+                "SELECT * FROM messages WHERE session_id = ? AND role = ?", (session_id, message.get("role")))
+                if transcript_row_snapshot(row) == snapshot]
+            text = [int(row["id"]) for row in versions
+                    if row["active"] and (watermark is None or row["id"] <= watermark)]
+            if not text:
+                if any(not row["active"] and row["compacted"] for row in versions):
+                    from persistence.sqlite._state.errors import HeldRowRewrittenError
+                    raise HeldRowRewrittenError(
+                        f"held history of session {session_id} was summarized by another compaction before the commit")
+                return []  # no row still holds the loaded version: it changed after the load and stays live
     uids = {int(row["id"]): row[MESSAGE_UID] for row in conn.execute(
         f"SELECT id, message_uid FROM messages WHERE id IN ({_placeholders(text)})", text)} if uid and text else {}
     open_rows = [row_id for row_id in text if row_id not in claimed and uids.get(row_id) in (None, "", uid)]

@@ -83,6 +83,31 @@ def test_row_edited_after_the_load_stays_live(backend, scope_a):
     assert sorted(row["content"] for row in live) == ["S", "old prompt, edited", "recent reply"]
 
 
+@pytest.mark.parametrize("edit", [False, True])
+@pytest.mark.parametrize("uid", ["legacy", "duplicated"])
+def test_snapshot_names_its_row_when_the_load_rewrote_its_text(backend, scope_a, uid, edit):
+    """The load strips a padded prompt, so equal text finds only a later echo; the snapshot still names the row."""
+    store = backend.open(scope_a)
+    db = store.holder()
+    create_session(db, "sid", source="test")
+    for i, text in enumerate(["q", "a", " old ", "answer"]):
+        row_id = append_message(db, "sid", ["user", "assistant"][i % 2], text, message_uid=f"u{i}")
+        if i == 2:
+            target = row_id
+    if uid == "legacy":
+        db._conn.execute("UPDATE messages SET message_uid = NULL WHERE id = ?", (target,))
+        db._conn.commit()
+    held = get_messages_as_conversation(db, "sid", repair_alternation=True)
+    if edit:
+        db._conn.execute("UPDATE messages SET content = 'edited' WHERE id = ?", (target,))
+        db._conn.commit()
+    append_message(db, "sid", "user", "old", message_uid="u2" if uid == "duplicated" else "echo")
+    append_message(db, "sid", "assistant", "unseen", message_uid="extra")
+    live = _commit(db, store, held, [{"role": "user", "content": "S"}, _fresh_compaction_message_copy(held[-1])], 1)
+    # Rows the compactor never saw stay live, and so does an edit made after the load.
+    assert [row["content"] for row in live] == ["S", "answer", *(["edited"] if edit else []), "old", "unseen"]
+
+
 def test_compaction_over_history_another_compaction_summarized_declines(backend, scope_a):
     store = backend.open(scope_a)
     db = store.holder()

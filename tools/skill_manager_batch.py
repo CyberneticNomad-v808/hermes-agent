@@ -305,12 +305,16 @@ class _BatchWrites:
         with suppress(OSError):
             info = parent.lstat()
             fd = None
-            if os.name == "posix":
-                fd = os.open(parent, os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW)
-                if not os.path.samestat(info, os.fstat(fd)):
+            try:
+                if os.name == "posix":
+                    fd = os.open(parent, os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW)
+                    if not os.path.samestat(info, os.fstat(fd)):
+                        return
+                self.parents.append((parent, info, fd))
+                fd = None  # The batch now owns the handle.
+            finally:
+                if fd is not None:
                     os.close(fd)
-                    return
-            self.parents.append((parent, info, fd))
 
     def close(self):
         for _, _, fd in self.parents:
@@ -324,18 +328,26 @@ def _make_skill_dir(skill_dir: Path, category):
     with skill_file_lock(provenance.lock_path()):
         parent = skill_dir.parent
         writes = _batch_writes.get()
-        if category and writes is not None:
-            mkdir_under_hermes_home(parent.parent)
-            try:
-                make_user_dir(parent)
-            except FileExistsError:
-                if not parent.is_dir():
-                    raise
+        for attempt in range(2):
+            if category and writes is not None:
+                mkdir_under_hermes_home(parent.parent)
+                try:
+                    make_user_dir(parent)
+                except FileExistsError:
+                    if not parent.is_dir():
+                        raise
+                else:
+                    writes.pin_category(parent)
             else:
-                writes.pin_category(parent)
-        else:
-            mkdir_under_hermes_home(parent)
-        skill_dir.mkdir(exist_ok=False)
+                mkdir_under_hermes_home(parent)
+            try:
+                skill_dir.mkdir(exist_ok=False)
+                return
+            except FileNotFoundError:
+                # A different profile sharing create_dir can prune an empty
+                # category between the two mkdir calls. Re-check the root once.
+                if attempt or not category or parent.exists():
+                    raise
 
 
 _batch_writes: ContextVar[_BatchWrites | None] = ContextVar("skill_batch_writes", default=None)

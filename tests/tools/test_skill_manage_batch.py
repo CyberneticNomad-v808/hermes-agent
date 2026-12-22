@@ -288,6 +288,40 @@ class TestSkillManageBatch(unittest.TestCase):
         self.assertTrue(parent.is_dir())
         self.assertFalse((folder / "SKILL.md").exists())
 
+    @unittest.skipUnless(os.name == "posix", "Directory pins use POSIX descriptors")
+    def test_failed_category_pin_closes_descriptor(self):
+        from pathlib import Path
+        from tools import skill_manager_batch as batch
+
+        writes = batch._BatchWrites()
+        with patch.object(os, "fstat", side_effect=OSError("unavailable")), \
+                patch.object(os, "close", wraps=os.close) as close:
+            writes.pin_category(Path(self.home))
+            writes.close()
+            close.assert_called_once()
+        self.assertFalse(writes.parents)
+
+    def test_category_removed_before_child_mkdir(self):
+        from pathlib import Path
+
+        target = Path(self.home) / "skills" / "new" / "fresh"
+        mkdir = Path.mkdir
+        removed = []
+
+        def race(path, *args, **kwargs):
+            if path == target and not removed:
+                path.parent.rmdir()
+                removed.append(True)
+            return mkdir(path, *args, **kwargs)
+
+        with patch.object(Path, "mkdir", race):
+            result = self._call("fresh", [
+                {"action": "create", "category": "new", "content": SK.format(n="fresh")},
+            ])
+        self.assertTrue(removed)
+        self.assertTrue(result["success"], result)
+        self.assertTrue((target / "SKILL.md").is_file())
+
     def test_failed_create_removes_its_new_category(self):
         result = self._call("fresh", [
             {"action": "create", "category": "new", "content": SK.format(n="fresh")},

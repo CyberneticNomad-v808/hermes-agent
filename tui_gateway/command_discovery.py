@@ -508,7 +508,8 @@ def _store_catalog_entry_locked(scope_key: tuple, entry: _CatalogCacheEntry) -> 
         return False  # a build that started later already published: never roll it back
     flight = _CATALOG_INFLIGHT.get(scope_key)
     if entry.degraded:
-        known = [e.retried_epoch for e in (current, flight and flight.held) if e is not None]
+        held = flight.held if flight is not None else None
+        known = [e.retried_epoch for e in (current, held) if e is not None]
         entry = replace(entry, retried_epoch=max([entry.retried_epoch, *known]))
     if flight is not None:
         flight.publish(entry)

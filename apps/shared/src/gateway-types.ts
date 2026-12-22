@@ -99,6 +99,8 @@ export interface GatewayCompletionItem {
 // ── Commands / completion ────────────────────────────────────────────
 
 export interface CommandsCatalogResponse {
+  /** Skill discovery was incomplete. Older gateways omit this field. */
+  skills_incomplete?: true | null
   canon?: Record<string, string>
   categories?: SlashCategory[]
   /** Registry commands (every name and alias): `slash_exec` false = the shared gateway's slash.exec refuses it. */

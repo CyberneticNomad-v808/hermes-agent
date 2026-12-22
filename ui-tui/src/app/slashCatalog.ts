@@ -13,10 +13,6 @@ import { $uiState } from './uiStore.js'
 
 type SetCatalog = (catalog: null | SlashCatalog) => void
 
-/** `skills_incomplete`: the gateway could not read every skill, so this answer may be missing some.
- *  Older gateways never send it. */
-type CatalogReply = CommandsCatalogResponse & { skills_incomplete?: boolean | null }
-
 /** The one catalog load whose reply may be shown. `again`: `skills.changed` arrived after its request
  *  went out, so the reply may predate that change and one more request follows. */
 interface CatalogFlight {
@@ -38,7 +34,7 @@ let retry: { at: number; delayMs: number; rpc: GatewayRpc; setCatalog: SetCatalo
 /** The session whose skills are on screen; an incomplete answer with no skills must not blank them. */
 let skillsShown: { sid: null | string } | null = null
 
-function applyReply(r: CatalogReply | null, own: CatalogFlight, setCatalog: SetCatalog) {
+function applyReply(r: CommandsCatalogResponse | null, own: CatalogFlight, setCatalog: SetCatalog) {
   const { rpc, sid } = own
   const incomplete = r?.skills_incomplete === true
 
@@ -82,7 +78,7 @@ async function fetchCatalog(rpc: GatewayRpc, sid: null | string, setCatalog: Set
     own.again = false
 
     try {
-      const r = await rpc<CatalogReply>('commands.catalog', sid ? { session_id: sid } : {})
+      const r = await rpc<CommandsCatalogResponse>('commands.catalog', sid ? { session_id: sid } : {})
 
       if (current()) {
         applyReply(r, own, setCatalog)

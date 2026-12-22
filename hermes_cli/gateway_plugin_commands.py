@@ -28,7 +28,7 @@ _CATEGORY = "Plugin commands"  # tui_gateway/command_discovery.py
 GONE = object()  # run(): the gateway no longer has the command; the caller dispatches the name again
 STOPPED = object()  # call_unbounded(): Ctrl+C stopped the wait (the stopped line is printed)
 _GONE_LINE = "  /{}: the gateway no longer has this plugin command; nothing was run."
-_SKILLS_RETRY_S = 30.0  # typing: how long a live gateway's failed skill read stands (it can block that long)
+_SKILLS_RETRY_S = 30.0  # how long a failed skill read holds typing back, and an incomplete list a reopened menu
 _CHOICE_POLL_S = 0.1  # how often a running command's clarify requests are looked for
 _STOPPED_LINE = "  /{}: stopped waiting. The command keeps running in the gateway and its reply will not be shown."
 
@@ -47,6 +47,7 @@ def _read(cli, connection):
     result is published only if neither moved during the call: a reply from epoch E that arrives after
     a concurrent redial is never relabelled E+1 (``call_tagged``)."""
     session = getattr(cli, "session_id", None)
+    asking = _asking(cli, connection)
     rev = _skills_rev(connection)  # before the call: a change racing the reply leaves it stale
     catalog, epoch = _catalog(cli, connection, session)
     catalog = catalog or {}
@@ -73,7 +74,11 @@ def _read(cli, connection):
         cli._gateway_plugin_commands = (served, found)
         cli._gateway_busy_plugin_commands = (served, frozenset(
             name.lstrip("/") for name in catalog.get("plugin_busy_commands") or () if isinstance(name, str)))
-        cli._gateway_skills = ((*served, rev), skills, str(catalog.get("warning") or ""))
+        # Absent on older gateways, and when every skill was scanned.
+        incomplete = catalog.get("skills_incomplete") is True
+        cli._gateway_skills = ((*served, rev), skills, str(catalog.get("warning") or ""), incomplete)
+        if incomplete:
+            _hold_skills(cli, asking)
     return found
 
 
@@ -94,13 +99,18 @@ def _catalog(cli, connection, session):
 def invalidate(cli):
     """Drop ``cli``'s copy of the gateway's catalog after a skill rescan (``/reload skills``, ``/skills
     install``): the next read asks the gateway again."""
-    cli._gateway_plugin_commands = cli._gateway_skills = cli._gateway_skills_failed = None
+    cli._gateway_plugin_commands = cli._gateway_skills = cli._gateway_skills_hold = None
+
+
+def _hold_skills(cli, asking):
+    """Start the :data:`_SKILLS_RETRY_S` wait of a failed or incomplete skill read, for *asking* alone."""
+    cli._gateway_skills_hold = (asking, time.monotonic() + _SKILLS_RETRY_S)
 
 
 def _asking(cli, connection):
-    """What a failed skill read speaks for: this session, gateway life and skill revision, for one
-    visit. ``/resume`` starts a new visit, so a failure from before it, or still in flight across it,
-    never holds back a session the user came back to."""
+    """What a failed or incomplete skill read speaks for: this session, gateway life and skill revision,
+    for one visit. ``/resume`` starts a new visit, so a failure from before it, or still in flight across
+    it, never holds back a session the user came back to."""
     return (*_boundary(cli, connection), _skills_rev(connection), getattr(cli, "_session_visit", None))
 
 
@@ -129,17 +139,23 @@ def skills(cli, *, notes=False, typing=False):
     gateway. A failed refresh keeps only this session's last list from the same connection epoch.
     ``typing``: the prompt's own lookup, on its UI thread at every key, does not repeat a failed read for
     :data:`_SKILLS_RETRY_S`; a skill change, session switch, redial, hang-up or :func:`invalidate` asks
-    again at once. What the user asked for (``/help``, Ctrl+P, a submitted command) never waits that out."""
+    again at once. What the user asked for (``/help``, Ctrl+P, a submitted command) never waits that out,
+    and it alone re-reads a list the gateway marked incomplete (``skills_incomplete``: a recovery it may
+    never announce), at most once per wait."""
     from hermes_cli.gateway_side import connection_for
     connection = connection_for(cli)
     if connection is None:
         return None
-    boundary, found, warning = getattr(cli, "_gateway_skills", None) or (None, None, "")
+    boundary, found, warning, incomplete = getattr(cli, "_gateway_skills", None) or (None, None, "", False)
     asking = _asking(cli, connection)
     wanted = asking[:-1]  # a list the gateway did serve stays good across visits
-    if _hung_up(connection) or boundary != wanted:
-        failed, retry_at = getattr(cli, "_gateway_skills_failed", None) or (None, 0.0)
-        if not typing or _hung_up(connection) or failed != asking or time.monotonic() >= retry_at:
+    stale = _hung_up(connection) or boundary != wanted
+    if stale or (incomplete and not typing):
+        held, retry_at = getattr(cli, "_gateway_skills_hold", None) or (None, 0.0)
+        due = _hung_up(connection) or held != asking or time.monotonic() >= retry_at
+        if due or (stale and not typing):
+            if not stale:
+                _hold_skills(cli, asking)  # a menu opened during this read shows the current list
             try:
                 _read(cli, connection)
             except GatewayClientError as exc:
@@ -147,10 +163,10 @@ def skills(cli, *, notes=False, typing=False):
                 # Timed from the failure, which may itself have taken the whole RPC timeout. One that
                 # lands after a session switch must not replace the current visit's own.
                 if _asking(cli, connection) == asking:
-                    cli._gateway_skills_failed = (asking, time.monotonic() + _SKILLS_RETRY_S)
+                    _hold_skills(cli, asking)
         # Keep the stale revision so a later lookup retries. A redial or session switch
         # during the read must never expose the previous session's menu.
-        boundary, found, warning = getattr(cli, "_gateway_skills", None) or (None, {}, "")
+        boundary, found, warning, _ = getattr(cli, "_gateway_skills", None) or (None, {}, "", False)
         if not boundary or _hung_up(connection) or boundary[:-1] != _boundary(cli, connection):
             return "" if notes else {}
     return warning if notes else found

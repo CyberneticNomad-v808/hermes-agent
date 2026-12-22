@@ -100,10 +100,16 @@ class ReviewIdleQueue:
     def enqueue(self, agent: Any, session_key: str, kwargs: dict[str, Any],
                 dispatch: Optional[Callable[[], None]] = None) -> None:
         """Add (or replace — newest snapshot wins) a session's pending review, keeping the ORIGINAL
-        enqueue time on coalesce so a busy session cannot push its age-out forever."""
+        enqueue time on coalesce so a busy session cannot push its age-out forever. Two automatic
+        reviews coalesce into one covering both scopes; a plugin's ``dispatch`` item only replaces."""
         with self._lock:
             existing = self._pending.get(session_key)
             enqueued_at = existing.enqueued_at if existing is not None else self._now()
+            if existing is not None and existing.dispatch is None and dispatch is None:
+                # A preempted review comes back with the snapshot it started from: older than ``existing``.
+                newest = existing.kwargs if kwargs.get("_requeue_attempts") else kwargs
+                kwargs = {**newest, **{scope: bool(existing.kwargs.get(scope) or kwargs.get(scope))
+                                       for scope in ("review_memory", "review_skills")}}
             self._pending[session_key] = _PendingReview(
                 agent, session_key, kwargs, enqueued_at, contextvars.copy_context(), dispatch)
         self._ensure_thread()

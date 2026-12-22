@@ -771,41 +771,40 @@ def _persist_projected_messages(agent, turn, messages: list[dict[str, Any]]) -> 
 
 
 def _finish_codex_turn(agent, turn, messages: list[dict[str, Any]], *, original_user_message: Any,
-                       should_review_memory: bool | None = None, final_response: Any) -> dict[str, Any]:
+                       final_response: Any) -> dict[str, Any]:
     """Post-turn bookkeeping mirroring the chat_completions loop; returns usage fields.
     ``final_response`` is the reply after ``transform_llm_output``: memory keeps what the user got."""
-    from agent.review_signals import memory_review_due, settle_review_counters, skill_review_due
+    from agent.review_signals import memory_review_due, reviews_to_run, settle_review_counters, skill_review_due
 
     # run_conversation() already bumped _turns_since_memory / _user_turn_count; only _iters_since_skill is ours.
     agent._iters_since_skill = getattr(agent, "_iters_since_skill", 0) + turn.tool_iterations
     _record_codex_app_server_compaction(agent, turn)
     usage_result = _record_codex_app_server_usage(agent, turn, messages=messages)
-    # Both triggers decided at turn end, as in turn_finalizer.
-    should_review_skills = skill_review_due(agent)
-    if should_review_memory is None:
-        should_review_memory = memory_review_due(agent)
     # External memory sync skipped on interrupt/error (no partial transcripts).
     if not turn.interrupted and turn.error is None:
         _call_guarded(getattr(agent, "_sync_external_memory_for_turn", None), "external memory sync raised", kwargs=dict(
             original_user_message=original_user_message, final_response=final_response, interrupted=False, messages=messages,
         ))
+    if turn.error is not None:
+        # The chat loop may retry this same user turn on a fallback: leave a due review to the turn that completes.
+        return usage_result
+    # Both triggers decided at turn end, as in turn_finalizer.
+    memory_due, skills_due = memory_review_due(agent), skill_review_due(agent)
+    review_memory, review_skills = reviews_to_run(agent, memory_due=memory_due, skills_due=skills_due)
     # Background review fork: only when a trigger tripped AND a real final response exists, and never
     # for an agent that skips background review (cron, safe worker), same as the chat loop.
     scheduled = False
     spawn = getattr(agent, "_spawn_background_review", None)
     if (spawn is not None and turn.final_text and not turn.interrupted
             and not getattr(agent, "skip_background_review", False)
-            and (should_review_memory or should_review_skills)):
+            and (review_memory or review_skills)):
         try:
-            spawn(
-                messages_snapshot=list(messages), review_memory=should_review_memory,
-                review_skills=should_review_skills,
-            )
+            spawn(messages_snapshot=list(messages), review_memory=review_memory, review_skills=review_skills)
             scheduled = True
         except Exception:
             logger.debug("background review spawn raised", exc_info=True)
-    settle_review_counters(agent, review_memory=should_review_memory, review_skills=should_review_skills,
-                           scheduled=scheduled)
+    # This runtime fires no post_llm_call, so an unscheduled review was never announced.
+    settle_review_counters(agent, memory_due=memory_due, skills_due=skills_due, scheduled=scheduled, announced=False)
     return usage_result
 
 
@@ -832,8 +831,7 @@ def _transform_codex_reply(agent, turn, turn_id: Any) -> dict[str, Any]:
 
 
 def run_codex_app_server_turn(agent, *, user_message: str, original_user_message: Any, messages: list[dict[str, Any]],
-                              effective_task_id: str, should_review_memory: bool | None = None,
-                              turn_id: Any = None) -> dict[str, Any]:
+                              effective_task_id: str, turn_id: Any = None) -> dict[str, Any]:
     """Hand the turn to a ``codex app-server`` subprocess and project its events into ``messages``.
     Returns the chat_completions result shape. The user message is ALREADY in ``messages`` — never append it again."""
     # Defense in depth for compression.checkpoint_required: agent init refuses the combination, but
@@ -869,8 +867,7 @@ def run_codex_app_server_turn(agent, *, user_message: str, original_user_message
     if _persist_projected_messages(agent, turn, messages) and not getattr(turn, "should_retire", False):
         _store_codex_thread_id(agent, turn.thread_id)
     usage_result = _finish_codex_turn(
-        agent, turn, messages, original_user_message=original_user_message, should_review_memory=should_review_memory,
-        final_response=reply["final_response"],
+        agent, turn, messages, original_user_message=original_user_message, final_response=reply["final_response"],
     )
     return _turn_result(
         interrupt, messages, api_calls=1, completed=not turn.interrupted and turn.error is None, error=turn.error,

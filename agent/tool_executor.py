@@ -38,6 +38,7 @@ from agent import plugin_live_notes, session_worktrees
 from agent import turn_tool_tally
 from agent.lsp import deferred as lsp_deferred
 from agent.prompt_cache_scope import conversation_id
+from agent.review_signals import note_saved_by_model
 from agent.inline_tool_executors import (
     INLINE_TOOL_EXECUTORS, InlineToolContext, apply_transform_tool_result,
     emit_on_tool_start, emit_terminal_post_tool_call, is_context_engine_tool,
@@ -731,10 +732,6 @@ def _dispatch_authorized_once(
             return _blocked(dispatch_refusal, dispatch_refusal["error"])
         if not _release_post_claim():
             return _blocked({"error": DISPATCH_INTERRUPTED}, DISPATCH_INTERRUPTED)
-        if ref.name == "memory":
-            agent._turns_since_memory = 0
-        elif ref.name == "skill_manage":
-            agent._iters_since_skill = 0
         _advance_start_order(lambda: _begin_tool_execution(agent, ref, display_index))
         if emit_tool_start and ref.name != "tool_call":
             emit_on_tool_start(agent, function_name=ref.name, function_args=ref.args, effective_task_id=ref.task_id, tool_call_id=ref.call_id, middleware_trace=ref.trace)
@@ -745,7 +742,10 @@ def _dispatch_authorized_once(
             try:
                 if receipt := fenced_refusal(_sid, ref.name, ref.args):
                     return _blocked(json.loads(receipt), "effect_fence")
-                return _run_with_activity_heartbeat(agent, ref.name, lambda: execute(ref.args))
+                result = _run_with_activity_heartbeat(agent, ref.name, lambda: execute(ref.args))
+                if ref.name in ("memory", "skill_manage") and not _detect_tool_failure(ref.name, result)[0]:
+                    note_saved_by_model(agent, ref.name)
+                return result
             finally:
                 state.facts = facts()
 

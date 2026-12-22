@@ -21,7 +21,9 @@ from session_rules.recovery import trailing_tool_run_has_receipt
 from session_rules.turns import flatten_message_text
 from agent.message_metadata import append_message, stamp_message_timestamp
 from agent.message_sanitization import _sanitize_surrogates
-from agent.review_signals import build_review_signals, memory_review_due, settle_review_counters, skill_review_due
+from agent.review_signals import (
+    build_review_signals, memory_review_due, reviews_to_run, settle_review_counters, skill_review_due,
+)
 from agent.served_model import result_model_fields
 
 # Verification-continuation nudges (verify-on-stop / pre_verify) must be stripped from
@@ -717,8 +719,7 @@ def _restore_unsubmitted_corrections(agent, messages, interrupted) -> None:
 def finalize_turn(
     agent, *, final_response, api_call_count, interrupted, failed, messages, conversation_history,
     effective_task_id, turn_id, user_message, original_user_message, _turn_exit_reason,
-    _should_review_memory=None, _pending_verification_response=None,
-    _pending_verification_response_previewed=False,
+    _pending_verification_response=None, _pending_verification_response_previewed=False,
 ):
     """Run the post-loop finalization and return the turn ``result`` dict."""
     from agent.conversation_loop import logger
@@ -864,17 +865,16 @@ def finalize_turn(
 
     # Review triggers: decided ONCE at turn end (after any mid-turn ``memory``/``skill_manage`` call
     # restarted its counter), before post_llm_call so the hook's review_signals and the spawn agree.
-    _should_review_skills = skill_review_due(agent)
-    if _should_review_memory is None:
-        _should_review_memory = memory_review_due(agent)
+    _skills_due, _memory_due = skill_review_due(agent), memory_review_due(agent)
+    _review_announced = bool(final_response) and not interrupted
     _platform = getattr(agent, "platform", None) or ""
     _response_transformed = False
     _pre_transform_response = None
-    if final_response and not interrupted:
+    if _review_announced:
         final_response, _response_transformed, _pre_transform_response = _apply_output_hooks(
             agent, final_response, logger, platform=_platform, effective_task_id=effective_task_id,
             turn_id=turn_id, original_user_message=original_user_message, messages=messages,
-            memory_review_due=_should_review_memory, skill_review_due=_should_review_skills,
+            memory_review_due=_memory_due, skill_review_due=_skills_due,
         )
     else:
         from agent.prompt_suggestion import score_previous_offer
@@ -980,14 +980,15 @@ def finalize_turn(
     from agent.voice_turn_route import end_voice_turn_route
     end_voice_turn_route(agent)
 
+    _review_memory, _review_skills = reviews_to_run(agent, memory_due=_memory_due, skills_due=_skills_due)
     _review_scheduled = _mirror_turn_to_memory(
         agent, original_user_message=original_user_message, final_response=final_response,
-        interrupted=interrupted, messages=messages, review_memory=_should_review_memory,
-        review_skills=_should_review_skills, vetoed=vetoed,
+        interrupted=interrupted, messages=messages, review_memory=_review_memory,
+        review_skills=_review_skills, vetoed=vetoed,
     )
     settle_review_counters(
-        agent, review_memory=_should_review_memory, review_skills=_should_review_skills,
-        scheduled=_review_scheduled,
+        agent, memory_due=_memory_due, skills_due=_skills_due,
+        scheduled=_review_scheduled, announced=_review_announced,
     )
 
     # compression.prepare_ahead (default on): near the trigger, write the next compaction summary

@@ -1620,7 +1620,7 @@ def _finalize_from_state(agent: Any, s: _LoopState) -> dict[str, Any]:
     """Post-loop finalization (agent/turn_finalizer.finalize_turn) fed from the loop state."""
     return finalize_turn(agent, **{
         name: getattr(s, name)
-        for name in inspect.signature(finalize_turn).parameters if name != "agent" and hasattr(s, name)
+        for name in inspect.signature(finalize_turn).parameters if name != "agent"
     })
 
 

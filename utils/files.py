@@ -225,18 +225,21 @@ def _copy_fallback(tmp_str: str, real_path: str) -> None:
     os.unlink(tmp_str)
 
 
-def atomic_replace(tmp_path: str | Path, target: str | Path) -> str:
+def atomic_replace(tmp_path: str | Path, target: str | Path, *, before_replace=None) -> str:
     """Atomically move *tmp_path* onto *target*, preserving symlinks.
 
     Resolves a symlink first so ``os.replace`` writes the real file in place and the symlink
     survives. Otherwise identical to ``os.replace`` unless the rename fails with EXDEV/EBUSY
     (cross-device, bind-mount, busy file: copy/fsync/unlink immediately — these never clear on
     retry) or a Windows rename contended by another open handle (winerror 5/32/33: bounded retry,
-    then in-place rewrite).
+    then in-place rewrite). *before_replace()* runs ahead of every one of those attempts, and an
+    exception from it leaves the target alone.
     """
+    check = before_replace or (lambda: None)
     target_str = str(target)
     real_path = _publish_path(target_str)
     tmp_str = str(tmp_path)
+    check()
     try:
         os.replace(tmp_str, real_path)
         return real_path
@@ -247,6 +250,7 @@ def atomic_replace(tmp_path: str | Path, target: str | Path) -> str:
         if contended:
             for attempt in range(1, _REPLACE_RETRY_ATTEMPTS + 1):
                 time.sleep(_replace_retry_delay(attempt))
+                check()
                 try:
                     os.replace(tmp_str, real_path)
                     return real_path
@@ -260,6 +264,7 @@ def atomic_replace(tmp_path: str | Path, target: str | Path) -> str:
         logger.debug("atomic_replace: %s -> %s failed with %s; falling back to %s", tmp_str, real_path,
                      getattr(exc, "winerror", None) or errno.errorcode.get(exc.errno or 0, exc.errno),
                      "in-place rewrite" if contended else "copy")
+        check()
         # The rewrite re-raises its own error, so an ACL denial is reported as such, not as contention.
         (_rewrite_in_place if contended else _copy_fallback)(tmp_str, real_path)
     return real_path
@@ -432,8 +437,8 @@ def _atomic_write(path: Path, write, *, prefix: str, encoding: str = "utf-8", mo
     wrote at umask, and silently tightening every fresh cache/state file to 0600 breaks shared
     volume mounts; an existing target with no *mode* keeps mkstemp's bits, as before. *fsync_dir*
     also fsyncs the resolved target's parent so the rename itself is durable.
-    *before_replace()* runs once the temp file is synced, just before the replace; raising from it
-    leaves the target alone (a last look, not a lock: a write landing after it is still replaced).
+    *before_replace()* runs once the temp file is synced, just before each replace attempt; raising
+    from it leaves the target alone (a last look, not a lock: a write landing after it is still replaced).
     The temp file is removed on any failure — ``BaseException`` on purpose, so KeyboardInterrupt / SystemExit still
     clean up.
     """
@@ -454,9 +459,8 @@ def _atomic_write(path: Path, write, *, prefix: str, encoding: str = "utf-8", mo
             write(f)
             f.flush()
             os.fsync(f.fileno())
-        if before_replace is not None:
-            before_replace()
-        replaced = Path(atomic_replace(tmp_path, path))  # symlink-preserving actual destination
+        hook = {} if before_replace is None else {"before_replace": before_replace}
+        replaced = Path(atomic_replace(tmp_path, path, **hook))  # symlink-preserving actual destination
         _restore_file_metadata(replaced, original_owner, mode)
         if fsync_dir:
             fsync_directory(replaced.parent)

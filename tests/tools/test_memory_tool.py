@@ -791,6 +791,26 @@ class TestExternalDriftGuard:
         assert path.read_bytes() == drifted + b" outside"
         assert store._entries_for("memory") == [entry] and not list(path.parent.glob(".mem_*"))
 
+    @pytest.mark.parametrize("contended", [False, True])
+    def test_outside_write_while_the_rename_fails_is_not_overwritten_by_the_fallback(self, store, monkeypatch, contended):
+        """A bind mount or a file held open on Windows fails the rename, and the retry or in-place
+        copy that follows must look at the file again: whoever holds it may have just saved it."""
+        import errno
+        import utils.files
+        store.add("memory", "User likes brevity.")
+        path = self._plant_drift(store)
+        drifted = path.read_bytes()
+
+        def save_outside_then_fail(src, dst):
+            path.write_bytes(drifted + b" outside")
+            raise OSError(errno.EACCES if contended else errno.EXDEV, "rename failed")
+        with monkeypatch.context() as m:
+            m.setattr(utils.files, "_is_contended_windows_replace_error", lambda exc: contended)
+            m.setattr(utils.files, "_replace_retry_delay", lambda attempt: 0)
+            m.setattr(utils.files.os, "replace", save_outside_then_fail)
+            assert store.remove("memory", "User likes")["success"] is False
+        assert path.read_bytes() == drifted + b" outside" and not list(path.parent.glob(".mem_*"))
+
     def test_approved_remove_and_add_replaces_only_the_reviewed_oversized_entry(self, store, monkeypatch):
         """One reviewed batch may drop an oversized entry and add text. It is refused once that
         entry changed, and a direct batch naming only part of the entry stays refused."""

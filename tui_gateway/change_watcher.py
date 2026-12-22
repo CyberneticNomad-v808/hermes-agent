@@ -891,9 +891,12 @@ def _skills_sig():
     nested under a category) moves it, and attached clients refetch ``commands.catalog`` from this
     gateway instead of rescanning disk. Each scope's live offer verdicts ride along as rows of the same
     shape, ``(home, gate, offered)``: an app installed or Kanban toggled changes the menu with no file
-    moving."""
+    moving. So does a skill scan that works again after failing: the first row counts those."""
     from agent.skill_commands import published_offer_rows, published_scopes_signature
-    return (*published_scopes_signature(), *published_offer_rows())
+    from tui_gateway.command_discovery import settled_skill_scans
+    # The first tick only seeds: a recovery found there would reach nobody, so it is left for the next.
+    settled = settled_skill_scans(rescan="skills.changed" in _change_sigs)
+    return (("", "settled", settled), *published_scopes_signature(), *published_offer_rows())
 
 
 def _skills_changed_payload(before, after) -> dict | None:

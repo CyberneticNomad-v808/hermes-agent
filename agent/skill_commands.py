@@ -519,7 +519,7 @@ def scan_skill_commands(*, reuse_parses: bool = False) -> dict[str, dict[str, An
     new_profile_entries: dict[str, Optional[tuple[dict, str, str]]] = {}
     scan_ok = False
     try:
-        from agent.skill_utils import TIER_PROJECT
+        from agent.skill_utils import TIER_PROJECT, host_read_failure
         from tools.skills_tool import _get_disabled_skill_names, _skill_catalog
         disabled = _get_disabled_skill_names()
         seen_names: set = set()
@@ -527,7 +527,7 @@ def scan_skill_commands(*, reuse_parses: bool = False) -> dict[str, dict[str, An
         # project > local > create_dir > external precedence (live profile dir, #67277) and leaves
         # same-tier duplicates to their exact paths (`/skill a/one`), so a bare slug never guesses.
         # Hidden rows too: the catalog caches its own gate verdicts, while this scan asks them live.
-        for entry in _skill_catalog(include_hidden=True):
+        for entry in _skill_catalog(include_hidden=True, strict=True):
             if entry["status"] != "unique":
                 continue
             path, path_str = Path(entry["path"]), str(entry["path"])
@@ -539,7 +539,9 @@ def scan_skill_commands(*, reuse_parses: bool = False) -> dict[str, dict[str, An
                     parsed = _scan_skill_md(path, disabled, seen_names, commands, gates)
                     if cacheable:
                         new_profile_entries[path_str] = parsed
-            except Exception:
+            except Exception as exc:
+                if host_read_failure(exc):
+                    raise  # not this file's fault: the scan has no answer
                 logger.debug("Skipping skill %s during command scan", path, exc_info=True)
         scan_ok = True
     except Exception:

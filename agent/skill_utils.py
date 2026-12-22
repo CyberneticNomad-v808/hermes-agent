@@ -3,6 +3,7 @@ Import-light by design: no tool registry or provider resolution at import time; 
 readers import hermes_cli's config modules on first use."""
 
 import ast
+import errno
 import hashlib
 import logging
 import os
@@ -631,11 +632,23 @@ def is_quarantined_project_skill(skill_md) -> bool:
     return quarantined
 
 
-def iter_project_skill_files(project_dir: Path):
+#: The host could not answer (descriptors, memory, a device or network share), unlike a missing or
+#: forbidden file: the same read can succeed later with nothing on disk having changed.
+_HOST_READ_ERRNOS = frozenset(
+    {errno.EMFILE, errno.ENFILE, errno.ENOMEM, errno.EIO, getattr(errno, "ESTALE", errno.EIO)})
+
+
+def host_read_failure(exc: BaseException) -> bool:
+    """Whether *exc* says the host, not the file, failed the read (:data:`_HOST_READ_ERRNOS`)."""
+    return isinstance(exc, OSError) and exc.errno in _HOST_READ_ERRNOS
+
+
+def iter_project_skill_files(project_dir: Path, onerror: Callable[[OSError], None] | None = None):
     """Yield non-quarantined SKILL.md files under a trusted project dir — the
     single iteration chokepoint for the project tier, so the quarantine cannot
     be bypassed by a call site forgetting the check."""
-    yield from (p for p in iter_skill_index_files(project_dir, "SKILL.md") if not is_quarantined_project_skill(p))
+    yield from (p for p in iter_skill_index_files(project_dir, "SKILL.md", onerror=onerror)
+                if not is_quarantined_project_skill(p))
 
 
 def normalize_skill_lookup_name(identifier: str) -> str:
@@ -904,16 +917,18 @@ def _bounded_skill_walk(root: str, budget: int, stopping):
 
 
 def iter_skill_index_files(skills_dir: Path, filename: str, *, limit: int | None = None,
-                           stopping: Callable[[], bool] | None = None):
+                           stopping: Callable[[], bool] | None = None,
+                           onerror: Callable[[OSError], None] | None = None):
     """Walk skills_dir yielding sorted paths matching *filename*; prunes
-    EXCLUDED_SKILL_DIRS, support dirs of skill roots, and symlink/junction loops."""
+    EXCLUDED_SKILL_DIRS, support dirs of skill roots, and symlink/junction loops. ``onerror``
+    (unbounded walks only) gets the error of a directory that could not be listed, as in ``os.walk``."""
     # Budget child directories too: a sparse tree may never hit the file limit.
     remaining = None if limit is None else 4 * limit
     matches: list[str] = []
     # Logical dir path -> real ancestor targets collected across symlink jumps along the active
     # DFS branch. Prunes self-loops, upward links, and mutual cycles without hiding sibling links.
     ancestors: dict[str, tuple[str, ...]] = {}
-    walk = (os.walk(str(skills_dir), followlinks=True) if limit is None
+    walk = (os.walk(str(skills_dir), followlinks=True, onerror=onerror) if limit is None
             else _bounded_skill_walk(str(skills_dir), 32 * limit, stopping))
     for root, dirs, files in walk:
         if stopping is not None and stopping():

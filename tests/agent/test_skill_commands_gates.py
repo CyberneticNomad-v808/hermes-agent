@@ -249,3 +249,53 @@ def test_a_scope_whose_scan_failed_hears_when_its_skills_are_back(
     assert "/plain" in sc.get_skill_commands()
     poll(400.0)
     assert poll(500.0) == []
+
+
+@pytest.mark.parametrize("when", ["menu_loaded", "first_menu", "first_tick"])
+def test_a_menu_read_while_descriptors_ran_out_is_corrected_once(gated_home, monkeypatch, skills_watch, when):
+    """The CLI's catalog request has no retry of its own: a menu answered while the host refused reads keeps
+    the previous list, and one notice follows once the same, unmoved files can be read."""
+    import errno
+
+    import agent.skill_commands as sc
+    from tui_gateway import command_discovery as cd
+
+    cd.clear_command_catalog_cache()
+    read, broken = Path.read_text, [False]
+
+    def read_text(path, *a, **kw):
+        if broken[0] and path.name == "SKILL.md":
+            raise OSError(errno.EMFILE, "Too many open files")
+        return read(path, *a, **kw)
+
+    monkeypatch.setattr(Path, "read_text", read_text)
+    skills = Path(sc._resolve_skill_commands_home()) / "skills"
+
+    def menu():
+        return {"/plain", "/late"} & set(cd.command_catalog(load_cfg=dict)["skills"])
+
+    def install():
+        (skills / "late").mkdir()
+        (skills / "late" / "SKILL.md").write_text("---\nname: late\ndescription: d\n---\nb\n", encoding="utf-8")
+
+    now = iter(range(100, 10_000, 100))
+    said = lambda: len(skills_watch(float(next(now))))
+    if when == "menu_loaded":
+        assert menu() == {"/plain"}
+        said()
+        install()
+        assert said() == 1
+    elif when == "first_menu":
+        said()
+        install()
+    else:
+        install()
+    broken[0] = True
+    held = {"/plain"} if when == "menu_loaded" else set()
+    for _ in range(3):  # the user keeps typing through the outage; it is announced at most once
+        assert menu() == held
+        assert said() <= (when == "first_menu")
+        when = "" if when == "first_menu" else when
+    broken[0] = False
+    assert [said(), said()] == [1, 0]
+    assert menu() == {"/plain", "/late"}

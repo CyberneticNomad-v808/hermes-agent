@@ -5,9 +5,12 @@ memory review (``memory.nudge_interval``) and tool-calling iterations since the 
 (``skills.creation_nudge_interval``). A plugin that does its own after-turn work (a review-style
 :meth:`PluginContext.fork_session`, say) can follow the same cadence instead of counting tool calls
 itself. ``post_llm_call`` fires before the review decision, so the due flags here are the exact
-values that decision uses: :func:`skill_review_due` is evaluated once per turn by the finalizer
-and passed both to the hook and to the spawn; ``memory_review_due`` was decided when the turn
-started (and that counter was already reset to 0 when it fired).
+values that decision uses: :func:`skill_review_due` and :func:`memory_review_due` are evaluated
+once at turn end (after any mid-turn ``memory``/``skill_manage`` call reset its counter) and passed
+both to the hook and to the spawn. A due counter restarts only once the review is actually
+scheduled (:func:`settle_review_counters`), so a turn that ends without one carries the review to
+the next completed turn; when Hermes forks no review for the agent it restarts on the due turn as
+before, keeping the cadence a plugin follows.
 """
 
 from __future__ import annotations
@@ -28,6 +31,31 @@ class ReviewSignals(dict):
 
     def __reduce__(self):
         return (ReviewSignals, (dict(self),))
+
+
+def memory_review_due(agent: Any) -> bool:
+    """The memory-review trigger: enough user turns since the last memory review (or ``memory``
+    call) and the built-in memory store is available."""
+    return bool(
+        "memory" in agent.valid_tool_names
+        and agent._memory_store
+        and agent._memory_nudge_interval > 0
+        and agent._turns_since_memory >= agent._memory_nudge_interval
+    )
+
+
+def settle_review_counters(agent: Any, *, review_memory: bool, review_skills: bool, scheduled: bool) -> None:
+    """Restart each due counter once its review was scheduled, or when this agent never forks one
+    (cron, subagent, disabled in config). An unscheduled due review (interrupted, empty, vetoed,
+    spawn raised) keeps its counter so the next completed turn schedules it once."""
+    if not (review_memory or review_skills):
+        return
+    if not scheduled and background_review_enabled(agent):
+        return
+    if review_memory:
+        agent._turns_since_memory = 0
+    if review_skills:
+        agent._iters_since_skill = 0
 
 
 def skill_review_due(agent: Any) -> bool:
@@ -52,10 +80,11 @@ def background_review_enabled(agent: Any) -> bool:
 
 def build_review_signals(agent: Any, *, memory_review_due: bool, skill_review_due: bool) -> ReviewSignals:
     """``post_llm_call``'s ``review_signals`` for the turn ``agent`` is finalizing; counters are the
-    values at hook time (a due skill review resets its counter only after the hook)."""
+    values at hook time (a due skill review resets its counter only after the hook). The memory
+    counter reads 0 on a due turn, the value it restarts at, as it always has."""
     return ReviewSignals(
         tool_iterations_since_skill_review=int(agent._iters_since_skill),
-        user_turns_since_memory_review=int(agent._turns_since_memory),
+        user_turns_since_memory_review=0 if memory_review_due else int(agent._turns_since_memory),
         skill_review_due=bool(skill_review_due),
         memory_review_due=bool(memory_review_due),
         background_review_enabled=background_review_enabled(agent),

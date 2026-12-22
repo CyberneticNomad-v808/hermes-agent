@@ -21,7 +21,7 @@ from session_rules.recovery import trailing_tool_run_has_receipt
 from session_rules.turns import flatten_message_text
 from agent.message_metadata import append_message, stamp_message_timestamp
 from agent.message_sanitization import _sanitize_surrogates
-from agent.review_signals import build_review_signals, skill_review_due
+from agent.review_signals import build_review_signals, memory_review_due, settle_review_counters, skill_review_due
 from agent.served_model import result_model_fields
 
 # Verification-continuation nudges (verify-on-stop / pre_verify) must be stripped from
@@ -657,11 +657,12 @@ def public_pre_transform(agent, pre_transform: Optional[Any]) -> Optional[Any]:
 
 def _mirror_turn_to_memory(
     agent, *, original_user_message, final_response, interrupted, messages, review_memory, review_skills, vetoed,
-) -> None:
+) -> bool:
     """External-memory sync (+ next prefetch), then the background memory/skill review. A prompt a
-    ``pre_llm_call`` hook vetoed never leaves the host, so neither runs for that turn."""
+    ``pre_llm_call`` hook vetoed never leaves the host, so neither runs for that turn. Returns
+    whether the review was scheduled (the spawn returned without raising)."""
     if vetoed:
-        return
+        return False
     agent._sync_external_memory_for_turn(
         original_user_message=original_user_message, final_response=final_response,
         interrupted=interrupted, messages=messages,
@@ -681,6 +682,8 @@ def _mirror_turn_to_memory(
                 messages_snapshot=list(messages), review_memory=review_memory,
                 review_skills=review_skills,
             )
+            return True
+    return False
 
 
 def _settle_leftover_steer(agent, result) -> bool:
@@ -713,8 +716,8 @@ def _restore_unsubmitted_corrections(agent, messages, interrupted) -> None:
 
 def finalize_turn(
     agent, *, final_response, api_call_count, interrupted, failed, messages, conversation_history,
-    effective_task_id, turn_id, user_message, original_user_message, _should_review_memory,
-    _turn_exit_reason, _pending_verification_response=None,
+    effective_task_id, turn_id, user_message, original_user_message, _turn_exit_reason,
+    _should_review_memory=None, _pending_verification_response=None,
     _pending_verification_response_previewed=False,
 ):
     """Run the post-loop finalization and return the turn ``result`` dict."""
@@ -859,9 +862,11 @@ def finalize_turn(
             agent, final_response, _turn_exit_reason, preserved_verification_fallback, logger,
         )
 
-    # Skill trigger: decided ONCE, from the tool iterations THIS turn used, before post_llm_call so
-    # the hook's review_signals and the review spawn below agree.
+    # Review triggers: decided ONCE at turn end (after any mid-turn ``memory``/``skill_manage`` call
+    # restarted its counter), before post_llm_call so the hook's review_signals and the spawn agree.
     _should_review_skills = skill_review_due(agent)
+    if _should_review_memory is None:
+        _should_review_memory = memory_review_due(agent)
     _platform = getattr(agent, "platform", None) or ""
     _response_transformed = False
     _pre_transform_response = None
@@ -975,13 +980,14 @@ def finalize_turn(
     from agent.voice_turn_route import end_voice_turn_route
     end_voice_turn_route(agent)
 
-    if _should_review_skills:
-        agent._iters_since_skill = 0
-
-    _mirror_turn_to_memory(
+    _review_scheduled = _mirror_turn_to_memory(
         agent, original_user_message=original_user_message, final_response=final_response,
         interrupted=interrupted, messages=messages, review_memory=_should_review_memory,
         review_skills=_should_review_skills, vetoed=vetoed,
+    )
+    settle_review_counters(
+        agent, review_memory=_should_review_memory, review_skills=_should_review_skills,
+        scheduled=_review_scheduled,
     )
 
     # compression.prepare_ahead (default on): near the trigger, write the next compaction summary

@@ -23,11 +23,17 @@ class _Conn:
 
     def __init__(self, plugins, reply=None, catalog_error=None):
         self.calls = []
+        self.events = queue.Queue()
+        self.states = {}
         self._plugins = plugins
         self._reply = reply or {"type": "exec", "output": "mcp says hi"}
         self.catalog_error = catalog_error
         self.extra = {}  # merged into the catalog reply (e.g. plugin_discovery_error)
         self.after_catalog = None  # runs once the reply exists, before the caller sees it
+
+    def state(self, session_id):
+        from hermes_cli.gateway_connection import SessionState
+        return self.states.setdefault(session_id, SessionState(session_id))
 
     def call(self, method, **params):
         return self.call_tagged(method, **params)[0]
@@ -289,6 +295,33 @@ def test_a_hung_up_connection_rereads_the_sessions_skills(monkeypatch):
     conn.closed, conn.extra = True, {"skills": ["/new-skill"]}  # same epoch until the next call redials
     assert set(gateway_plugin_commands.skills(c) or ()) == {"/new-skill"}
     assert _catalog_reads(conn) == 2
+
+
+@pytest.mark.parametrize("failure", ["transport", "discovery"])
+def test_failed_skill_refresh_keeps_only_same_session_and_retries(monkeypatch, failure):
+    from hermes_cli.gateway_plugin_commands import skills
+
+    conn = _Conn({})
+    conn.extra = {"skills": ["/plain"], "warning": "old notice"}
+    cli = _cli(monkeypatch, conn)
+    assert set(skills(cli) or ()) == {"/plain"}
+    conn.skills_rev += 1
+    if failure == "transport":
+        conn.catalog_error = GatewayClientError("unavailable")
+    else:
+        conn.extra = {"plugin_discovery_error": "broken"}
+    assert set(skills(cli) or ()) == {"/plain"}
+    assert skills(cli, notes=True) == "old notice"
+    conn.catalog_error, conn.extra = None, {"skills": ["/fresh"]}
+    assert set(skills(cli) or ()) == {"/fresh"}
+    conn.catalog_error = GatewayClientError("unavailable")
+    conn.skills_rev += 1
+    if failure == "transport":
+        cli.session_id = "different"
+    else:
+        conn.closed = True  # the next call redials into a different gateway epoch
+    assert skills(cli) == {}
+    assert skills(cli, notes=True) == ""
 
 
 def test_skills_changed_drops_the_attached_clis_skill_list(monkeypatch):

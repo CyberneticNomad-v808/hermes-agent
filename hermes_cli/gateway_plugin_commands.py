@@ -117,7 +117,7 @@ def _cached(cli, connection):
 def skills(cli, *, notes=False):
     """``{"/key": {name, description}}`` of the session's skill commands from the gateway's catalog
     (``notes``: its one-line notice instead, e.g. skills a built-in command shadows), or None off the
-    gateway. A failed read is printed once per input and lists none; nothing is scanned here."""
+    gateway. A failed refresh keeps only this session's last list from the same connection epoch."""
     from hermes_cli.gateway_side import connection_for
     connection = connection_for(cli)
     if connection is None:
@@ -128,8 +128,11 @@ def skills(cli, *, notes=False):
             _read(cli, connection)
         except GatewayClientError as exc:
             logger.debug("commands.catalog unavailable: %s", exc)
+        # Keep the stale revision so the next lookup retries. A redial or session switch
+        # during the read must never expose the previous session's menu.
+        boundary, found, warning = getattr(cli, "_gateway_skills", None) or (None, {}, "")
+        if not boundary or _hung_up(connection) or boundary[:-1] != _boundary(cli, connection):
             return "" if notes else {}
-        _seen, found, warning = getattr(cli, "_gateway_skills", None) or (None, {}, "")
     return warning if notes else found
 
 

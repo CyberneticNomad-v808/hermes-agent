@@ -299,6 +299,20 @@ def _rollback(snapshots, results, claims):
 _ADVISORY_KEYS = ("lint_warnings", "lint_hint")
 
 
+def _batch_failure(i, op, name, parsed, note):
+    fail = {  # key order is wire-visible
+        "success": False,
+        "error": (f"operations[{i}] ({op['action']} on '{name}') failed: "
+                  f"{parsed.get('error', 'unknown error')} — batch aborted, {note}."),
+        "failed_index": i, "completed_before_failure": i}
+    # Carry the failing op's teaching payload (patch's file_preview /
+    # fuzzy-match hints) through — without it the model recovers blind.
+    for k, v in parsed.items():
+        if k not in ("success", "error") and v is not None:
+            fail.setdefault(k, v)
+    return json.dumps(fail, ensure_ascii=False)
+
+
 def _run_batch_op(dispatch, op, **kwargs):
     # The registry catches handler exceptions outside this transaction. Convert
     # them here while the snapshots are still available for rollback.
@@ -387,17 +401,7 @@ def _skill_manage_batch(operations, default_name: str | None = None, task_id: st
                 if not parsed.get("success"):
                     rollback_failed = True
                     note, rollback_failed = _rollback(snapshots, results, claims)
-                    fail = {  # key order is wire-visible
-                        "success": False,
-                        "error": (f"operations[{i}] ({op['action']} on '{names[i]}') failed: "
-                                  f"{parsed.get('error', 'unknown error')} — batch aborted, {note}."),
-                        "failed_index": i, "completed_before_failure": i}
-                    # Carry the failing op's teaching payload (patch's file_preview /
-                    # fuzzy-match hints) through — without it the model recovers blind.
-                    for k, v in parsed.items():
-                        if k not in ("success", "error") and v is not None:
-                            fail.setdefault(k, v)
-                    return json.dumps(fail, ensure_ascii=False)
+                    return _batch_failure(i, op, names[i], parsed, note)
                 entry = {"name": names[i], "action": op["action"],
                          "file_path": op.get("file_path"), "success": True}
                 # Advisory payloads (linter findings, org-sharing note) ride on the op result; the

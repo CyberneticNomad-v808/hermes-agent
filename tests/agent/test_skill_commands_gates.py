@@ -519,3 +519,104 @@ def test_a_skills_root_that_cannot_be_listed_keeps_the_menu(gated_home, monkeypa
     st.find_all_skills()  # a short listing is shown, never kept
     broken[0] = False
     assert "plain" in {s["name"] for s in st.find_all_skills()}
+
+
+@pytest.mark.parametrize("fault", ["lasting", "scan_only"])
+@pytest.mark.parametrize("warm", [False, True])
+@pytest.mark.parametrize("code", ["EIO", "ESTALE"])
+@pytest.mark.parametrize("lost", ["local", "external", "project"])
+def test_one_lost_skills_root_hides_only_its_own_skills(
+        gated_home, monkeypatch, tmp_path, skills_watch, lost, code, warm, fault):
+    """A share behind one skills root goes away, perhaps for good: the other roots' skills, new ones too, stay
+    in the menu, and its own return with one notice, even if only the scan (not the signature) saw the fault."""
+    import errno
+    import os
+    import sys
+
+    import agent.skill_commands as sc
+    from agent.runtime_cwd import reset_session_cwd, set_session_cwd
+    from tools import skills_tool as st
+    from tui_gateway import command_discovery as cd
+
+    home, repo = Path(sc._resolve_skill_commands_home()), tmp_path / "repo"
+    (repo / ".git").mkdir(parents=True)
+    roots = {"local": home / "skills", "external": tmp_path / "ext", "project": repo / ".hermes" / "skills"}
+
+    def install(root, name):
+        (roots[root] / name).mkdir(parents=True)
+        (roots[root] / name / "SKILL.md").write_text(
+            f"---\nname: {name}\ndescription: d\n---\nb\n", encoding="utf-8")
+
+    for root in roots:
+        install(root, f"in-{root}")
+        install(root, f"off-{root}")
+    with (home / "config.yaml").open("a", encoding="utf-8") as config:
+        config.write(f"skills:\n  disabled: [off-local, off-external, off-project]\n"
+                     f"  external_dirs: ['{roots['external']}']\n  trusted_project_dirs: ['{repo}']\n")
+    real, broken = os.scandir, [False]
+
+    def scandir(path="."):
+        signing = sys._getframe(1).f_code.co_name == "_walk_dir_tree_signature"
+        if broken[0] and str(path) == str(roots[lost]) and not (signing and fault == "scan_only"):
+            raise OSError(getattr(errno, code, errno.EIO), "injected", str(path))
+        return real(path)
+
+    def menu():
+        return {n[1:] for n in cd.command_catalog(load_cfg=dict)["skills"] if n.startswith(("/in-", "/off-", "/late-"))}
+
+    now = iter(range(100, 10_000, 100))
+    said = lambda: len(skills_watch(float(next(now))))
+    monkeypatch.setattr(os, "scandir", scandir)
+    cd.clear_command_catalog_cache()
+    everything, healthy = {f"in-{root}" for root in roots}, {f"in-{root}" for root in roots if root != lost}
+    token = set_session_cwd(str(repo))
+    try:
+        said()
+        if warm:
+            assert menu() == everything
+            said()
+        broken[0] = True
+        st.clear_skills_cache()  # rows listed moments ago would rightly still be served
+        for root in roots:
+            if root != lost:
+                install(root, f"late-{root}")
+                healthy.add(f"late-{root}")
+        said()
+        cd.note_skills_changed()  # the client asks again
+        assert menu() == healthy
+        assert set(sc.scan_skill_commands()) >= {f"/{name}" for name in healthy}
+        said()
+        assert [said(), said()] == [0, 0]
+        broken[0] = False
+        assert [said(), said()] == [1, 0]
+        assert menu() == everything | healthy
+    finally:
+        reset_session_cwd(token)
+
+
+def test_an_external_root_that_could_not_be_checked_is_not_forgotten(gated_home, monkeypatch, tmp_path, skills_watch):
+    """The share is away when its folder is first looked up: that is no verdict that the folder is missing."""
+    import errno
+    import os
+
+    import agent.skill_commands as sc
+
+    ext, home = tmp_path / "ext", Path(sc._resolve_skill_commands_home())
+    (ext / "shared").mkdir(parents=True)
+    (ext / "shared" / "SKILL.md").write_text("---\nname: shared\ndescription: d\n---\nb\n", encoding="utf-8")
+    real, broken = os.stat, [True]
+
+    def failing(path, *a, **kw):
+        if broken[0] and str(path) == str(ext):
+            raise OSError(errno.EIO, "injected", str(path))
+        return real(path, *a, **kw)
+
+    monkeypatch.setattr(os, "stat", failing)
+    with (home / "config.yaml").open("a", encoding="utf-8") as config:
+        config.write(f"skills:\n  external_dirs: ['{ext}']\n")
+    ours = {"/plain", "/shared"}
+    assert ours & set(sc.get_skill_commands()) == {"/plain"}
+    skills_watch(100.0)
+    broken[0] = False
+    assert [skills_watch(200.0), skills_watch(300.0)] == [["skills.changed"], []]
+    assert ours & set(sc.get_skill_commands()) == ours

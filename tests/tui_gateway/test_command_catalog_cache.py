@@ -615,3 +615,59 @@ def test_skill_re_enabled_after_a_healthy_reload_during_a_retry_pause_is_found(c
     retry_pause.release()
     _drain_catalog_refreshes()
     assert events == [("skills.changed", {})] and _menu() == {"/alpha", "/beta"}
+
+
+@pytest.mark.parametrize("surface", ["tui", "classic"])
+def test_skills_incomplete_marks_only_menus_served_from_a_failed_read(catalog_env, monkeypatch, surface):
+    """An empty menu, or one missing a new install, looks exactly like a healthy one: the served answer says so,
+    from the cache too, and stops saying so after a good read. The mark alone is no reason to notify clients."""
+    import asyncio
+    from types import SimpleNamespace
+
+    from gateway.session_discovery import discover_commands
+    from tui_gateway.contracts.registry import METHODS
+
+    home, skills_dir, events = catalog_env
+    monkeypatch.setattr(cd, "_CATALOG_RETRY_DELAY_S", 0.0)
+    scan, signature, failing = st._skill_catalog, sc._skill_dirs_signature, ["scan"]
+
+    def flaky_scan(**kwargs):
+        if kwargs.get("strict") and failing == ["scan"]:
+            raise OSError("host cannot read")
+        return scan(**kwargs)
+
+    monkeypatch.setattr(st, "_skill_catalog", flaky_scan)
+    monkeypatch.setattr(sc, "_skill_dirs_signature", lambda: None if failing == ["signature"] else signature())
+
+    def menu():
+        if surface == "tui":
+            reply = vars(server)["handle_request"]({"id": "1", "method": "commands.catalog", "params": {}})["result"]
+        else:
+            reply = asyncio.run(discover_commands(
+                SimpleNamespace(profile_id=str(home)),
+                SimpleNamespace(profile_id=str(home), capabilities=["session:read"]), {}))
+        _drain_catalog_refreshes()
+        METHODS["commands.catalog"].result.model_validate(reply)
+        # The key is absent, never false or null, on a normal answer.
+        assert reply.get("skills_incomplete", True) is True
+        return set(reply["skills"]), "skills_incomplete" in reply
+
+    assert menu() == (set(), True)
+    failing.clear()
+    menu()  # the TUI is still answered from its cache while the good read runs
+    assert menu() == (set(), False)
+
+    _write_skill(skills_dir, "alpha")
+    cd.note_skills_changed()
+    menu()
+    assert menu() == ({"/alpha"}, False)
+    events.clear()
+    failing.append("signature")
+    cd.note_skills_changed()
+    menu()
+    assert [menu(), menu()] == [({"/alpha"}, True)] * 2  # the kept list, then the cached copy of it
+    failing.clear()
+    cd.note_skills_changed()
+    menu()
+    assert menu() == ({"/alpha"}, False)
+    assert events == []

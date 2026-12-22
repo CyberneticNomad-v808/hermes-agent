@@ -209,17 +209,20 @@ def _catalog_plugin_commands(cat: _Catalog, module_loader) -> None:
         cat.commands[key] = {"argument_mode": mode, "desktop": None}
 
 
-def _catalog_skills(cat: _Catalog, skills: dict[str, dict], module_loader) -> str:
-    """Append skill pairs and fill ``skills`` = ``{key: {usage, origin}}`` (every consumer ranks by them).
-    Returns the one-line notice for skills whose name is a built-in command (no ``/<name>`` entry;
-    ``agent.skill_commands`` guard), ``""`` when none."""
+def _catalog_skills(cat: _Catalog, skills: dict[str, dict], module_loader) -> None:
+    """Append skill pairs and fill ``skills`` = ``{key: {usage, origin}}`` (every consumer ranks by them)."""
     usage, origin_of = _skill_usage_lookup()
     sc = module_loader("agent.skill_commands")
     for k, info in sorted(sc.get_interactive_skill_commands().items()):
         cat.pairs.append([k, str(info.get("description", "Skill"))])
         name = str(info.get("name") or k.lstrip("/"))
         skills[k] = {"usage": usage(name), "origin": origin_of(name)}
-    collision_note = getattr(sc, "skill_command_collision_note", None)
+
+
+def _skill_collision_notice(module_loader) -> str:
+    """The one-line notice for skills whose name is a built-in command (no ``/<name>`` entry;
+    ``agent.skill_commands`` guard), ``""`` when none."""
+    collision_note = getattr(module_loader("agent.skill_commands"), "skill_command_collision_note", None)
     if collision_note is None:
         return ""
     names = sorted(s["name"] for s in module_loader("tools.skills_tool").find_all_skills())
@@ -257,10 +260,12 @@ class _CatalogCacheEntry:
 
     def announced(self) -> tuple:
         """What clients are told about when it changes: the menu and WHICH loaders failed. An error's
-        wording can differ on every attempt, and each announcement makes clients refetch and so retry."""
-        if not self.failed:
-            return self.payload, ()
-        return {**self.payload, "warning": "", "plugin_discovery_error": ""}, self.failed
+        wording can differ on every attempt, and each announcement makes clients refetch and so retry.
+        ``skills_incomplete`` is left out too: a menu that reads the same is no news."""
+        menu = {key: value for key, value in self.payload.items() if key != "skills_incomplete"}
+        if self.failed:
+            menu.update(warning="", plugin_discovery_error="")
+        return menu, self.failed
 
 
 @dataclass
@@ -434,6 +439,7 @@ def _copy_catalog(payload: dict) -> dict:
         "plugin_commands": dict(payload["plugin_commands"]),
         "plugin_busy_commands": list(payload["plugin_busy_commands"]),
         "retired": dict(payload["retired"]),
+        **({"skills_incomplete": True} if payload.get("skills_incomplete") else {}),
     }
 
 
@@ -482,7 +488,7 @@ def _build_command_catalog(load_cfg, module_loader) -> tuple[dict, bool, tuple[s
     _catalog_registry(cat, module_loader)
     warning = plugin_error = ""
     failed: list[str] = []
-    stale_skills = False
+    stale_skills = skills_listed = False
     skills: dict[str, dict] = {}
     failures: list[str] = []
     # Each loader is a degrade boundary: user config, third-party plugin registration and skill
@@ -503,7 +509,9 @@ def _build_command_catalog(load_cfg, module_loader) -> tuple[dict, bool, tuple[s
     try:
         from agent.skill_commands import watch_scan_failures
         with watch_scan_failures() as failures:
-            collision_note = _catalog_skills(cat, skills, module_loader)  # always runs: skills must list even when a loader failed
+            _catalog_skills(cat, skills, module_loader)  # always runs: skills must list even when a loader failed
+            skills_listed = True
+            collision_note = _skill_collision_notice(module_loader)
         stale_skills = bool(failures)  # the previous map was served: not a fresh answer
         warning = warning or collision_note
     except Exception as e:
@@ -521,6 +529,8 @@ def _build_command_catalog(load_cfg, module_loader) -> tuple[dict, bool, tuple[s
         "plugin_commands": cat.plugin_commands, "plugin_busy_commands": cat.plugin_busy_commands,
         # ``/old`` -> rendered rename notice: clients answer these before alias or fuzzy matching.
         "retired": module_loader("hermes_cli.commands").retired_command_notices()}
+    if failures or not skills_listed:  # not ``degraded``: another loader's failure leaves the skill list whole
+        payload["skills_incomplete"] = True
     return payload, stale_skills or bool(failed), tuple(failed)
 
 
@@ -618,7 +628,9 @@ def command_catalog(load_cfg=None, module_loader=import_module, scope=None, on_r
     (skills' message wins, then quick commands', then plugins'); only with no failure does it carry
     the built-in-name collision notice for skills that have no ``/<name>`` (empty when none). A plugin
     discovery failure is also ``plugin_discovery_error`` (empty when it worked), so a client can tell
-    "no plugin commands" from "plugin commands unknown" without parsing ``warning``. Quick
+    "no plugin commands" from "plugin commands unknown" without parsing ``warning``.
+    ``skills_incomplete`` is ``True`` when this answer's skill list is empty or outdated because skills
+    could not be read, and absent otherwise. Quick
     command, plugin command and skill discovery are all home-keyed, so ``scope`` (a context manager
     binding the calling session's profile home and workspace) wraps every loader: project-local skills
     register for the repo the session is actually in (#114359), and a profile-routed palette never

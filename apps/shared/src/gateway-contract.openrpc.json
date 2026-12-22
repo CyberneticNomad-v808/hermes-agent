@@ -14527,6 +14527,19 @@
             "title": "Skill Count",
             "type": "integer"
           },
+          "skills_incomplete": {
+            "anyOf": [
+              {
+                "const": true,
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Skills Incomplete"
+          },
           "warning": {
             "default": "",
             "title": "Warning",

@@ -4322,6 +4322,7 @@ export interface CommandsCatalogResult {
   categories?: CommandCategory[]
   skills?: Record<string, SkillCatalogEntry>
   skill_count?: number
+  skills_incomplete?: true | null
   warning?: string
   plugin_discovery_error?: string
   plugin_commands?: Record<string, string>

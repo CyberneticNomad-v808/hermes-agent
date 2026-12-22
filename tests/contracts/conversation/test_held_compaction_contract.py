@@ -133,6 +133,19 @@ def test_a_holding_proof_archives_only_what_it_covers_and_clones_the_rest(backen
     assert (totals(backend, scope_a, SESSION)).message_count == 3
 
 
+def test_a_carried_turn_with_no_stored_row_does_not_shift_the_tail_it_ends(backend, scope_a):
+    repo = backend.open(scope_a).messages
+    q1, a1, q2, a2 = _seed(repo, _msg("q1", 0), _msg("a1", 1, "assistant"), _msg("q2", 2), _msg("a2", 3, "assistant"))
+    # This turn's prompt is carried but not stored yet, so the caller counts only the two copies of stored rows.
+    turn = _msg("q3", 4, message_uid="f" * 32)
+    replacement = [_msg("SUMMARY", 5, "assistant"), _msg("q2", 2, repair_target=q2.id), _msg("a2", 3, "assistant", repair_target=a2.id), turn]
+    repo.compact(SESSION, replacement, watermark=repo.active_watermark(SESSION), carried_tail_count=2,
+                 coverage=HeldCoverage(covered_ids=(q1.id, a1.id, q2.id, a2.id)))
+    states = _states(repo)
+    assert (states[q2.id], states[a2.id]) == (RowVisibility.REWOUND, RowVisibility.REWOUND)
+    assert (states[q1.id], states[a1.id]) == (RowVisibility.COMPACTION_ARCHIVED, RowVisibility.COMPACTION_ARCHIVED)
+
+
 def test_compaction_returns_the_ids_its_replacement_rows_received(backend, scope_a):
     repo = backend.open(scope_a).messages
     before = {r.id for r in _seed(repo, _msg("one", 0), _msg("two", 1, "assistant"))}

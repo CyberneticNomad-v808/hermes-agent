@@ -617,18 +617,44 @@ def _named_row_plan(
                         "AND display_kind = 'model_switch' LIMIT 1", clone_ids).fetchone():
             from persistence.sqlite._state.errors import HeldRowRewrittenError
             raise HeldRowRewrittenError(f"a model switch in session {session_id} cannot be reconciled")
-    tail_below = tail_count - _carried_tail_slots(carried_unseen, len(compacted_messages), tail_count)
+    tail = _carried_tail_window(conn, session_id, compacted_messages, tail_count)
+    carrying = set(carried_unseen.values())
     rewind_ids = list(carried_ids)
-    if tail_below > 0:
-        first = len(compacted_messages) - int(tail_count)
-        carrying = set(carried_unseen.values())
+    if any(index not in carrying for index in tail):
         rewind_ids += _tail_originals(conn, covered_active, [
-            message for index, message in enumerate(compacted_messages[first:], first) if index not in carrying],
-            merged_away)
+            compacted_messages[index] for index in tail if index not in carrying], merged_away)
     # A weak claim (a rewritten carry naming the row) is archived as compacted history, never rewound out of display.
     rewind_ids += [row_id for row_id in unseen if row_id not in weak_claims]
     rewind_ids = list(dict.fromkeys(rewind_ids))
     return clone_ids, rewind_ids
+
+
+def _carried_tail_window(conn, session_id: str, compacted_messages: list[dict[str, Any]], tail_count: int) -> list[int]:
+    """Indices of the newest *tail_count* compacted dicts that stand for a stored row.
+
+    The caller leaves this turn's not-yet-stored dicts out of *tail_count* (their rows do not exist to
+    rewind). A dict is such a turn by identity: no row id, snapshot, persist marker or repair count, and
+    a uid no live row of the session carries. Skipping it keeps the window on the copies the count is for, so
+    the oldest carried copy is not left beside its compacted original.
+    """
+    from persistence.sqlite.conversation._store.rules import ABSORBED_ROW_IDS
+    from session_rules.turns import _DB_PERSISTED_MARKER, MERGED_DURABLE_ROWS, UNNAMED_DURABLE_ROWS
+
+    def _unstored(message: Any) -> bool:
+        if not isinstance(message, dict) or any(message.get(key) for key in (
+                "_row_id", ABSORBED_ROW_IDS, DB_ROW_SNAPSHOT, _DB_PERSISTED_MARKER, MERGED_DURABLE_ROWS, UNNAMED_DURABLE_ROWS)):
+            return False
+        uid = message_uid_or_none(message)
+        return bool(uid) and conn.execute("SELECT 1 FROM messages WHERE session_id = ? AND message_uid = ? AND active = 1 LIMIT 1",
+                                          (session_id, uid)).fetchone() is None
+
+    window: list[int] = []
+    index = len(compacted_messages)
+    while len(window) < int(tail_count) and index > 0:
+        index -= 1
+        if not _unstored(compacted_messages[index]):
+            window.append(index)
+    return window[::-1]
 
 
 def _tail_originals(conn, covered_active: list[int], tail: list[dict[str, Any]], merged_away: set[int]) -> list[int]:

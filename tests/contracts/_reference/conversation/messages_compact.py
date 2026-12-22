@@ -367,6 +367,18 @@ def _carried_tail_slots(carried: Mapping[int, int], replacement_count: int, tail
     return sum(1 for index in carried.values() if index >= replacement_count - tail_count)
 
 
+def _carried_tail_window(rows: Sequence[_StoredRow], replacement: Sequence[NewMessage], tail_count: int) -> list[int]:
+    """Indices of the newest ``tail_count`` replacement messages that stand for a stored row (``coverage._carried_tail_window``): a message with no repair target, snapshot, absorbed ids, repair counts or stored marker whose uid no live row carries is this turn's unstored prompt, which the count leaves out."""
+    uids = {row.message.message_uid for row in rows if row.message.message_uid}
+
+    def unstored(m: NewMessage) -> bool:
+        return (m.repair_target is None and m.db_row_snapshot is None and not m.absorbed_row_ids and not m.restored_from_store
+                and not m.merged_durable_rows and not m.unnamed_durable_rows and bool(m.message_uid) and m.message_uid not in uids)
+
+    window = [index for index in range(len(replacement) - 1, -1, -1) if not unstored(replacement[index])][:max(0, tail_count)]
+    return window[::-1]
+
+
 def _superseded(active: Sequence[_StoredRow], replacement: Sequence[NewMessage], replacement_tail: int, carried: list[int],
                 proved: Optional[tuple[list[int], set[int]]], watermark: Optional[Watermark]) -> tuple[set[int], list[_StoredRow]]:
     """The rows a compaction rewinds as superseded copies, and the rows it clones after the replacement (``_archive_named_rows`` with a holding proof, else the watermark split of ``_archive_and_compact_on_conn``). A tail row the replacement already carries is not cloned: it is rewound, or archived when its claim is weak, and the positional rewind of the carried tail's originals shrinks by the carried slots."""
@@ -380,9 +392,9 @@ def _superseded(active: Sequence[_StoredRow], replacement: Sequence[NewMessage],
     claimed, weak = _carried_tail(active, tail, replacement)
     below = replacement_tail - _carried_tail_slots(claimed, len(replacement), replacement_tail)
     if proved is not None:
-        first = len(replacement) - replacement_tail
         carrying = set(claimed.values())
-        tail_ids = set(_tail_originals(active, covered_ids, [m for index, m in enumerate(replacement[first:], first) if index not in carrying], proved[1])) if below > 0 else set()
+        window = [index for index in _carried_tail_window(active, replacement, replacement_tail) if index not in carrying]
+        tail_ids = set(_tail_originals(active, covered_ids, [replacement[index] for index in window], proved[1])) if window else set()
         originals = [row for row in active if row.id in tail_ids]
     else:
         bounded = [row for row in active if floor is None or row.id <= floor]

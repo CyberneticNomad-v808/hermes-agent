@@ -8,6 +8,7 @@ import hashlib
 import logging
 import os
 import re
+import stat
 import sys
 from pathlib import Path, PurePath
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
@@ -328,15 +329,21 @@ def get_external_skills_dirs() -> list[Path]:
         return []
     local_skills = get_skills_dir().resolve()
     result: list[Path] = []
+    unanswered = False
     for entry in _config_str_list(skills_cfg.get("external_dirs")):
         p = _home_relative(_expand_path(entry)).resolve()
         if p == local_skills or p in result:
             continue
-        if p.is_dir():
+        try:
+            present = stat.S_ISDIR(os.stat(p).st_mode)
+        except (OSError, ValueError) as exc:
+            present = False
+            unanswered |= getattr(exc, "errno", None) in _HOST_READ_ERRNOS | _PATH_READ_ERRNOS
+        if present:
             result.append(p)
         else:
             logger.debug("External skills dir does not exist, skipping: %s", p)
-    if cache_key is not None:
+    if cache_key is not None and not unanswered:  # a share that could not answer may be back on the next call
         _EXTERNAL_DIRS_CACHE[cache_key] = list(result)
     return result
 
@@ -639,13 +646,15 @@ _HOST_READ_ERRNOS = frozenset({errno.EMFILE, errno.ENFILE, errno.ENOMEM})
 _PATH_READ_ERRNOS = frozenset({errno.EIO, getattr(errno, "ESTALE", errno.EIO)})
 
 
-def host_read_failure(exc: BaseException, root: Path | None = None) -> bool:
-    """Whether *exc* leaves a skill scan without an answer: the host ran out, or the listing of the skills
-    *root* itself failed. A bad file or subfolder is not one: it must not hide every other skill."""
-    if not isinstance(exc, OSError):
-        return False
-    return exc.errno in _HOST_READ_ERRNOS or (
-        root is not None and exc.errno in _PATH_READ_ERRNOS and str(exc.filename) == str(root))
+def host_read_failure(exc: BaseException) -> bool:
+    """Whether *exc* leaves a skill scan without an answer: the host ran out."""
+    return isinstance(exc, OSError) and exc.errno in _HOST_READ_ERRNOS
+
+
+def lost_skills_root(exc: OSError, root: Path) -> bool:
+    """Whether *exc*, from walking the skills *root*, says that root itself could not be listed. A bad
+    subfolder is only skipped: it must not hide the root's other skills."""
+    return exc.errno in _PATH_READ_ERRNOS and str(exc.filename) == str(root)
 
 
 def iter_project_skill_files(project_dir: Path, onerror: Callable[[OSError], None] | None = None):

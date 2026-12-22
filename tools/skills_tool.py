@@ -407,16 +407,18 @@ def _row_visible(frontmatter: dict[str, Any]) -> Optional[bool]:
 
 def _skill_catalog(
     *, skip_disabled: bool = False, include_hidden: bool = False, strict: bool = False,
+    lost_roots: set[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Every scanned skill resolved by ``agent.skill_utils.resolve_skill_catalog`` (status /
     load_name / tier / path), visible ones only unless *include_hidden*; cached per session.
     Resolution runs over ALL files first — skill_view ignores platform/disabled gates when
     collecting candidates, so it asks for hidden rows too. A scan the host could not finish (out of file
     descriptors, a root that cannot be listed) lists what it read and is never cached; *strict* raises at the
-    first such error. One unreadable skill is only skipped."""
+    first such error, except that a caller passing *lost_roots* gets the unlistable roots added to it and the
+    other roots' skills, as long as one root could be listed. One unreadable skill is only skipped."""
     from agent.skill_utils import (
         TIER_PROJECT, host_read_failure, is_disabled_entry, iter_project_skill_files, iter_skill_index_files,
-        resolve_skill_catalog)
+        lost_skills_root, resolve_skill_catalog)
     cache_key = ("with_disabled" if skip_disabled else "filtered", include_hidden)
     disabled = set() if skip_disabled else _get_disabled_skill_names()
     roots, _ = skill_search_dirs()
@@ -438,9 +440,14 @@ def _skill_catalog(
     torn: list[Exception] = []
 
     def note(exc: Exception, root: Path | None = None) -> None:
-        if host_read_failure(exc, root):
-            if strict:
-                raise exc
+        lost = root is not None and isinstance(exc, OSError) and lost_skills_root(exc, root)
+        if lost and lost_roots is not None:
+            lost_roots.add(str(root))
+            if len(lost_roots) == len(roots):
+                raise exc  # nothing was listed: no answer, not an empty one
+        elif strict and (lost or host_read_failure(exc)):
+            raise exc
+        if lost or host_read_failure(exc):
             torn.append(exc)
 
     for idx, (tier, scan_dir) in enumerate(roots):  # project dirs go through the quarantine chokepoint
@@ -450,7 +457,7 @@ def _skill_catalog(
         if cached_root is not None and cached_root[0] == root_sig and (now - cached_root[1]) < _SKILLS_CACHE_TTL_SECONDS:
             rows = cached_root[2]
         else:
-            rows = []
+            rows, torn_before = [], len(torn)
             _iter = iter_project_skill_files if tier == TIER_PROJECT else lambda d, **kw: iter_skill_index_files(d, "SKILL.md", **kw)
             for skill_md in _iter(scan_dir, onerror=lambda e, root=scan_dir: note(e, root)):
                 if any(part in _EXCLUDED_SKILL_DIRS for part in skill_md.parts):
@@ -470,7 +477,7 @@ def _skill_catalog(
                 except Exception as e:
                     note(e)
                     logger.debug("Skipping skill at %s: failed to parse: %s", skill_md, e, exc_info=True)
-            if root_key is not None and not torn:
+            if root_key is not None and len(torn) == torn_before:
                 _SKILLS_CACHE.pop(root_key, None)
                 _SKILLS_CACHE[root_key] = (root_sig, now, rows)
                 root_keys = [k for k in list(_SKILLS_CACHE) if isinstance(k, tuple) and k and k[0] == "_root"]

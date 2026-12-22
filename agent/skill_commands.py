@@ -497,6 +497,14 @@ def _profile_signature_from(signature: Optional[tuple]) -> Optional[tuple]:
     return (global_roots, signature[1], signature[2])
 
 
+def _signature_without(signature: Optional[tuple], lost_roots: set[str]) -> tuple:
+    """*signature* with each of *lost_roots* as it signs while it cannot be listed (no entries): a map published
+    without their skills is current only for as long as they stay lost."""
+    if signature is None:
+        raise OSError("skill roots could not be signed")  # a map published unsigned would never be retired
+    return (tuple((root, () if root in lost_roots else tree) for root, tree in signature[0]), *signature[1:])
+
+
 def scan_skill_commands(*, reuse_parses: bool = False) -> dict[str, dict[str, Any]]:
     """Scan skill dirs and return {"/skill-name": {name, description, skill_md_path, skill_dir}}.
     Builds a local map and publishes once at the end: writing straight into the
@@ -538,7 +546,12 @@ def scan_skill_commands(*, reuse_parses: bool = False) -> dict[str, dict[str, An
         # project > local > create_dir > external precedence (live profile dir, #67277) and leaves
         # same-tier duplicates to their exact paths (`/skill a/one`), so a bare slug never guesses.
         # Hidden rows too: the catalog caches its own gate verdicts, while this scan asks them live.
-        for entry in _skill_catalog(include_hidden=True, strict=True):
+        lost_roots: set[str] = set()
+        entries = _skill_catalog(include_hidden=True, strict=True, lost_roots=lost_roots)
+        if lost_roots:
+            signature = _signature_without(signature, lost_roots)
+            _note_scan_failure("root")
+        for entry in entries:
             if entry["status"] != "unique":
                 continue
             path, path_str = Path(entry["path"]), str(entry["path"])

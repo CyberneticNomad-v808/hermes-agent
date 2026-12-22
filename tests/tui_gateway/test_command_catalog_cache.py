@@ -343,6 +343,13 @@ def test_older_background_refresh_does_not_overwrite_newer_plugin_catalog(catalo
         mgr._plugin_commands.pop("live-plugin-cmd", None)
 
 
+def _menu(sid=None):
+    # The gateway assembles handle_request at runtime.
+    params = {"session_id": sid} if sid else {}
+    reply = vars(server)["handle_request"]({"id": sid or "1", "method": "commands.catalog", "params": params})
+    return set(reply["result"]["skills"])
+
+
 @pytest.mark.parametrize("failure", ["scan", "signature"])
 def test_one_failed_skill_read_after_a_notice_is_retried_in_its_own_profile(catalog_env, monkeypatch, failure):
     """The watcher's notice is spent on the read that failed, so the menu must heal without another
@@ -358,11 +365,7 @@ def test_one_failed_skill_read_after_a_notice_is_retried_in_its_own_profile(cata
         monkeypatch.setitem(server._sessions, sid, {"profile_home": str(root), "cwd": str(root)})
     monkeypatch.setattr(cd, "_CATALOG_RETRY_DELAY_S", 0.0, raising=False)
 
-    def menu(sid):
-        reply = server.handle_request({"id": sid, "method": "commands.catalog", "params": {"session_id": sid}})
-        return set(reply["result"]["skills"])
-
-    assert (menu("A"), menu("B")) == ({"/mine"}, {"/theirs"})
+    assert (_menu("A"), _menu("B")) == ({"/mine"}, {"/theirs"})
     armed, built = [False], []
     build, catalog, signature = cd._build_command_catalog, st._skill_catalog, sc._skill_dirs_signature
 
@@ -389,18 +392,17 @@ def test_one_failed_skill_read_after_a_notice_is_retried_in_its_own_profile(cata
                         lambda: None if failure == "signature" and spent() else signature())
     _write_skill(skills_dir, "late")
     cd.note_skills_changed()
-    assert menu("A") == {"/mine"}  # the one refetch the notice causes
+    assert _menu("A") == {"/mine"}  # the one refetch the notice causes
     wait_until(lambda: bool(events), what="clients told once the retry read the new skill")
     _drain_catalog_refreshes()
     assert events == [("skills.changed", {})] and built == [home, home]
-    assert menu("A") == {"/mine", "/late"} and menu("B") == {"/theirs"}
+    assert _menu("A") == {"/mine", "/late"} and _menu("B") == {"/theirs"}
 
 
 def test_a_skill_read_that_keeps_failing_is_retried_once_per_notice(catalog_env, monkeypatch):
     _home, skills_dir, events = catalog_env
     _write_skill(skills_dir, "alpha")
-    request = {"id": "1", "method": "commands.catalog", "params": {}}
-    assert "/alpha" in server.handle_request(request)["result"]["skills"]
+    assert "/alpha" in _menu()
     monkeypatch.setattr(cd, "_CATALOG_RETRY_DELAY_S", 0.0, raising=False)
     built, build = [], cd._build_command_catalog
     monkeypatch.setattr(cd, "_build_command_catalog", lambda *a: built.append(1) or build(*a))
@@ -414,7 +416,7 @@ def test_a_skill_read_that_keeps_failing_is_retried_once_per_notice(catalog_env,
         cd.note_skills_changed()
         for expected in (2, 1, 1):  # the notice's rebuild and its one retry; later requests get no retry
             total += expected
-            assert "/alpha" in server.handle_request(request)["result"]["skills"]
+            assert "/alpha" in _menu()
             wait_until(lambda: len(built) >= total, what="catalog rebuilds")
             _drain_catalog_refreshes()
             assert len(built) == total

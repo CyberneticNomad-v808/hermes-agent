@@ -238,8 +238,11 @@ _CATALOG_INFLIGHT: dict[tuple, "_CatalogFlight"] = {}
 _skills_changed_epoch = 0
 # (home, project) scopes whose client was answered from a failed skill scan. No file need move when the scan
 # works again, so the change watcher retries them (:func:`settled_skill_scans`).
-_OWED_SCOPES: dict[tuple, None] = {}
+_OWED_SCOPES: dict[tuple, "_OwedScan"] = {}  # least recently answered first, for the cap
+_SETTLE_BUDGET_S = 0.25  # half a watcher tick: every other change watch waits for these scans
+_owed_turns = 0
 _settled_scans = 0
+_quiet_epoch = -1  # the skills_epoch in which a scope settled without a notice of its own
 _catalog_cache_gen = 0
 _catalog_build_seq = 0  # orders every build (sync or background) so an older one never overwrites a newer
 
@@ -282,6 +285,12 @@ class _CatalogFlight:
 
 
 @dataclass(frozen=True)
+class _OwedScan:
+    turn: int  # lowest is scanned next; a client asking again does not move it
+    epoch: int  # the skills_epoch the scan last failed in
+
+
+@dataclass(frozen=True)
 class _CatalogScopeState:
     scope_key: tuple | None
     plugin_tag: tuple | None
@@ -303,50 +312,84 @@ def _owe_skills_notice() -> None:
     from agent.skill_commands import _resolve_skill_commands_home, _resolve_skill_commands_project
     scope = (_resolve_skill_commands_home(), _resolve_skill_commands_project())
     with _CATALOG_LOCK:
-        _OWED_SCOPES.pop(scope, None)
-        _OWED_SCOPES[scope] = None
+        held = _OWED_SCOPES.pop(scope, None)
+        _OWED_SCOPES[scope] = _OwedScan(held.turn if held else _next_turn_locked(), _skills_changed_epoch)
         while len(_OWED_SCOPES) > _MAX_CATALOG_SCOPES:
             _OWED_SCOPES.pop(next(iter(_OWED_SCOPES)))
 
 
-def settled_skill_scans(*, rescan: bool) -> int:
-    """Change-watcher tick: scan again each scope owed a notice (free when none is). The count moves once per
-    tick in which any became readable, however many did; one that still fails stays owed and says nothing.
-    The refetch a notice causes reuses this scan (``_SKILLS_CACHE``)."""
-    global _settled_scans
-    with _CATALOG_LOCK:
-        owed = list(_OWED_SCOPES)
-        if not owed or not rescan:
-            return _settled_scans
+def _next_turn_locked() -> int:
+    global _owed_turns
+    _owed_turns += 1
+    return _owed_turns
+
+
+def _scan_owed(scopes: list[tuple]) -> dict[tuple, bool]:
+    """``{scope: readable}`` for as many *scopes*, in order, as start within the budget; always the first.
+    Readable means the menu's own scan works: it reads each file again after the (cached) skill listing."""
+    from agent import skill_commands
     from agent.runtime_cwd import reset_session_cwd, set_session_cwd
-    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+    from agent.runtime_scope import bind_profile_scope
     from tools import skills_tool
-    settled = []
+    scanned: dict[tuple, bool] = {}
+    deadline = time.monotonic() + _SETTLE_BUDGET_S
     with skills_tool.root_signature_memo():  # one walk per skills root, however many scopes share it
-        for home, project in owed:
-            home_token = set_hermes_home_override(home)
+        for home, project in scopes:
+            if scanned and time.monotonic() >= deadline:
+                break
             cwd_token = set_session_cwd(project or os.path.sep)
             try:
-                skills_tool._skill_catalog(include_hidden=True, strict=True)
-                settled.append((home, project))
-            except Exception:  # health: allow BLE001 -- still unreadable: asked again on the next tick
+                with bind_profile_scope(home, hydrate_secrets=False), skill_commands.watch_scan_failures() as failures:
+                    skill_commands.scan_skill_commands(reuse_parses=True, publish=False)
+                scanned[home, project] = not failures
+            except Exception:  # health: allow BLE001 -- still unreadable: asked again when its turn comes round
                 logger.debug("skill scan still failing", exc_info=True)
+                scanned[home, project] = False
             finally:
                 reset_session_cwd(cwd_token)
-                reset_hermes_home_override(home_token)
+    return scanned
+
+
+def settled_skill_scans(*, rescan: bool) -> int:
+    """Change-watcher tick: scan again the scopes owed a notice (free when none is), longest-waiting first,
+    until the time budget is spent. One that still fails goes to the back of the queue and says nothing.
+
+    The count moves, sending one notice, when a scope known to fail since the last notice is readable. That
+    notice reaches every client, so scopes that failed before it and turn out readable later are not
+    news one by one: they share a single follow-up, once all of them had a turn, for a client that missed it."""
+    global _settled_scans, _quiet_epoch
     with _CATALOG_LOCK:
-        for scope in settled:
-            _OWED_SCOPES.pop(scope, None)
-        _settled_scans += bool(settled)
+        if not _OWED_SCOPES or not rescan:
+            return _settled_scans
+        waiting = sorted(_OWED_SCOPES, key=lambda scope: _OWED_SCOPES[scope].turn)
+    scanned = _scan_owed(waiting)
+    with _CATALOG_LOCK:
+        now, news = _skills_changed_epoch, False
+        for scope, readable in scanned.items():
+            owed = _OWED_SCOPES.get(scope)
+            if owed is None:
+                continue  # evicted, or the cache was cleared, during the scan
+            if not readable:
+                _OWED_SCOPES[scope] = _OwedScan(_next_turn_locked(), now)
+                continue
+            del _OWED_SCOPES[scope]
+            if owed.epoch == now:
+                news = True
+            else:
+                _quiet_epoch = now
+        if news or (_quiet_epoch == now and all(owed.epoch == now for owed in _OWED_SCOPES.values())):
+            _settled_scans += 1
+            _quiet_epoch = -1
         return _settled_scans
 
 
 def clear_command_catalog_cache() -> None:
     """Drop cached command catalogs (test isolation)."""
-    global _catalog_cache_gen
+    global _catalog_cache_gen, _quiet_epoch
     with _CATALOG_LOCK:
         _CATALOG_CACHE.clear()
         _OWED_SCOPES.clear()
+        _quiet_epoch = -1
         _catalog_cache_gen += 1
 
 

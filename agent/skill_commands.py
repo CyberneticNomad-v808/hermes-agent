@@ -505,14 +505,17 @@ def _signature_without(signature: Optional[tuple], lost_roots: set[str]) -> tupl
     return (tuple((root, () if root in lost_roots else tree) for root, tree in signature[0]), *signature[1:])
 
 
-def scan_skill_commands(*, reuse_parses: bool = False) -> dict[str, dict[str, Any]]:
+def scan_skill_commands(*, reuse_parses: bool = False, publish: bool = True) -> dict[str, dict[str, Any]]:
     """Scan skill dirs and return {"/skill-name": {name, description, skill_md_path, skill_dir}}.
     Builds a local map and publishes once at the end: writing straight into the
     global exposed partial results to overlapping scans, which then logged
     bogus "already claimed" collisions against their own incumbents.
 
     ``reuse_parses``: only an offer gate moved, so re-select from the parsed files; otherwise a call on
-    an already-fresh scope is an explicit rescan and reads every file again."""
+    an already-fresh scope is an explicit rescan and reads every file again.
+
+    ``publish=False`` only finds out whether the scan would work (:func:`watch_scan_failures` tells): the
+    change watcher has no platform of its own, so a map it published would be one no client asked for."""
     if not can_read_skills():
         return {}
     platform, home, project = (
@@ -551,6 +554,8 @@ def scan_skill_commands(*, reuse_parses: bool = False) -> dict[str, dict[str, An
         if lost_roots:
             signature = _signature_without(signature, lost_roots)
             _note_scan_failure("root")
+        if not publish:
+            disabled = {entry["name"] for entry in entries}  # files are read, no command is built or collision logged
         for entry in entries:
             if entry["status"] != "unique":
                 continue
@@ -571,6 +576,8 @@ def scan_skill_commands(*, reuse_parses: bool = False) -> dict[str, dict[str, An
     except Exception:
         logger.debug("Skill command scan failed", exc_info=True)
         _note_scan_failure("scan")
+    if not publish:
+        return {}
     # Publish the scanned map atomically: a reader must see a consistent
     # (key, map) pair. Only the publish/lookup pair is locked; the scan above
     # (file I/O, deferred imports) stays outside it (#14536, #74574).

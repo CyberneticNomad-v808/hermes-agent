@@ -632,15 +632,20 @@ def is_quarantined_project_skill(skill_md) -> bool:
     return quarantined
 
 
-#: The host could not answer (descriptors, memory, a device or network share), unlike a missing or
-#: forbidden file: the same read can succeed later with nothing on disk having changed.
-_HOST_READ_ERRNOS = frozenset(
-    {errno.EMFILE, errno.ENFILE, errno.ENOMEM, errno.EIO, getattr(errno, "ESTALE", errno.EIO)})
+#: The process or host ran out (descriptors, memory): any read fails, whichever file it is, and can succeed
+#: later with nothing on disk having changed.
+_HOST_READ_ERRNOS = frozenset({errno.EMFILE, errno.ENFILE, errno.ENOMEM})
+#: The device or network share failed at one path, perhaps for good: no answer only about what is below it.
+_PATH_READ_ERRNOS = frozenset({errno.EIO, getattr(errno, "ESTALE", errno.EIO)})
 
 
-def host_read_failure(exc: BaseException) -> bool:
-    """Whether *exc* says the host, not the file, failed the read (:data:`_HOST_READ_ERRNOS`)."""
-    return isinstance(exc, OSError) and exc.errno in _HOST_READ_ERRNOS
+def host_read_failure(exc: BaseException, root: Path | None = None) -> bool:
+    """Whether *exc* leaves a skill scan without an answer: the host ran out, or the listing of the skills
+    *root* itself failed. A bad file or subfolder is not one: it must not hide every other skill."""
+    if not isinstance(exc, OSError):
+        return False
+    return exc.errno in _HOST_READ_ERRNOS or (
+        root is not None and exc.errno in _PATH_READ_ERRNOS and str(exc.filename) == str(root))
 
 
 def iter_project_skill_files(project_dir: Path, onerror: Callable[[OSError], None] | None = None):

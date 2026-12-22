@@ -412,7 +412,8 @@ def _skill_catalog(
     load_name / tier / path), visible ones only unless *include_hidden*; cached per session.
     Resolution runs over ALL files first — skill_view ignores platform/disabled gates when
     collecting candidates, so it asks for hidden rows too. A scan the host could not finish (out of file
-    descriptors...) lists what it read and is never cached; *strict* raises at the first such error."""
+    descriptors, a root that cannot be listed) lists what it read and is never cached; *strict* raises at the
+    first such error. One unreadable skill is only skipped."""
     from agent.skill_utils import (
         TIER_PROJECT, host_read_failure, is_disabled_entry, iter_project_skill_files, iter_skill_index_files,
         resolve_skill_catalog)
@@ -436,8 +437,8 @@ def _skill_catalog(
     scanned = []
     torn: list[Exception] = []
 
-    def note(exc: Exception) -> None:
-        if host_read_failure(exc):
+    def note(exc: Exception, root: Path | None = None) -> None:
+        if host_read_failure(exc, root):
             if strict:
                 raise exc
             torn.append(exc)
@@ -451,7 +452,7 @@ def _skill_catalog(
         else:
             rows = []
             _iter = iter_project_skill_files if tier == TIER_PROJECT else lambda d, **kw: iter_skill_index_files(d, "SKILL.md", **kw)
-            for skill_md in _iter(scan_dir, onerror=note):
+            for skill_md in _iter(scan_dir, onerror=lambda e, root=scan_dir: note(e, root)):
                 if any(part in _EXCLUDED_SKILL_DIRS for part in skill_md.parts):
                     continue
                 try:

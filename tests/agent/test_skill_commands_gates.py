@@ -451,3 +451,71 @@ def test_scopes_that_keep_failing_do_not_announce_each_other_forever(
         with _in_home(homes[-1]):
             sc.reload_skills()
         assert settle() >= 1
+
+
+@pytest.mark.parametrize("disabled", [False, True])
+@pytest.mark.parametrize("where", ["file", "folder"])
+@pytest.mark.parametrize("code", ["EIO", "ESTALE"])
+def test_one_skill_the_disk_cannot_read_hides_only_itself(gated_home, monkeypatch, code, where, disabled):
+    """A bad block or a stale share handle under one skill may be permanent: every other skill stays in the
+    menu, and later installs still reach it."""
+    import errno
+    import os
+
+    import agent.skill_commands as sc
+    from tools import skills_tool as st
+
+    home = Path(sc._resolve_skill_commands_home())
+    if disabled:
+        with (home / "config.yaml").open("a", encoding="utf-8") as config:
+            config.write("skills:\n  disabled: [bad]\n")
+
+    def install(name):
+        (home / "skills" / name).mkdir()
+        (home / "skills" / name / "SKILL.md").write_text(
+            f"---\nname: {name}\ndescription: d\n---\nb\n", encoding="utf-8")
+
+    install("bad")
+    bad = home / "skills" / "bad"
+    target, owner, name = (bad / "SKILL.md", Path, "read_text") if where == "file" else (bad, os, "scandir")
+    real = getattr(owner, name)
+
+    def refusing(path=".", *a, **kw):
+        if str(path) == str(target):
+            raise OSError(getattr(errno, code, errno.EIO), "injected", str(path))
+        return real(path, *a, **kw)
+
+    monkeypatch.setattr(owner, name, refusing)
+    ours = {"/plain", "/bad", "/late"}
+    assert ours & set(sc.get_skill_commands()) == {"/plain"}
+    install("late")
+    assert ours & set(sc.get_skill_commands()) == {"/plain", "/late"}
+    assert {"plain", "late"} <= {s["name"] for s in st.find_all_skills()}
+
+
+@pytest.mark.parametrize("code", ["EIO", "ESTALE", "EMFILE"])
+def test_a_skills_root_that_cannot_be_listed_keeps_the_menu(gated_home, monkeypatch, code):
+    """No answer about the whole root is not an empty root."""
+    import errno
+    import os
+
+    import agent.skill_commands as sc
+    from tools import skills_tool as st
+
+    root, real, broken = Path(sc._resolve_skill_commands_home()) / "skills", os.scandir, [False]
+
+    def scandir(path="."):
+        if broken[0] and str(path) == str(root):
+            raise OSError(getattr(errno, code, errno.EIO), "injected", str(path))
+        return real(path)
+
+    monkeypatch.setattr(os, "scandir", scandir)
+    assert "/plain" in sc.get_skill_commands()
+    broken[0] = True
+    st.clear_skills_cache()
+    with pytest.raises(OSError, match="injected"):
+        st._skill_catalog(include_hidden=True, strict=True)
+    assert "/plain" in sc.scan_skill_commands()
+    st.find_all_skills()  # a short listing is shown, never kept
+    broken[0] = False
+    assert "plain" in {s["name"] for s in st.find_all_skills()}

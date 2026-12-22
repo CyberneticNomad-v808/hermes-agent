@@ -377,13 +377,15 @@ def _skill_manage_batch(operations, default_name: str | None = None, task_id: st
         # Single-op path with the gate bypassed (the batch already cleared/staged it).
         results = []
         pending = []
-        rollback_failed = False
+        # None while applying operations; retain recovery copies if rollback itself is interrupted.
+        rollback_failed = None
         token = _smt._skill_gate_bypass.set(True)
         try:
             for i, op in enumerate(operations):
                 parsed = _run_batch_op(_smt._skill_manage_from, {**op, "name": names[i], "operations": None},
                                        task_id=task_id, session_id=session_id, _pending=pending)
                 if not parsed.get("success"):
+                    rollback_failed = True
                     note, rollback_failed = _rollback(snapshots, results, claims)
                     fail = {  # key order is wire-visible
                         "success": False,
@@ -402,6 +404,19 @@ def _skill_manage_batch(operations, default_name: str | None = None, task_id: st
                 # compact success row otherwise hides them and the model never sees a finding.
                 entry.update({k: parsed[k] for k in _ADVISORY_KEYS if parsed.get(k) is not None})
                 results.append(entry)
+            rollback_failed = False
+        except BaseException:
+            # A cancellation can land after dispatch queued a successful write
+            # but before we recorded its result. Never infer a write merely
+            # from a requested operation: the path may belong to someone else.
+            if rollback_failed is None:
+                rollback_failed = True
+                if len(pending) > len(results):
+                    index = len(results)
+                    op = operations[index]
+                    results.append({"name": names[index], "action": op["action"], "file_path": op.get("file_path")})
+                _, rollback_failed = _rollback(snapshots, results, claims)
+            raise
         finally:
             _smt._skill_gate_bypass.reset(token)
             if rollback_failed:

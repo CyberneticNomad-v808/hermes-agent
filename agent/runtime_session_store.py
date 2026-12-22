@@ -18,6 +18,7 @@ import sys
 import threading
 import time
 from hermes_dir_acl import make_user_dir
+from persistence.core.errors import HeldRowRewritten
 from persistence.workers.vocabulary import RECEIPT_PAYLOAD_MAX_BYTES
 
 # The owner listener's WebSocket frame cap (hermes_cli/web_server_boundary.py).
@@ -78,6 +79,17 @@ def apply_row_annotations(messages, annotations):
 
 class WorkerPersistenceError(RuntimeError):
     pass
+
+
+class WorkerHeldRowRewritten(WorkerPersistenceError, HeldRowRewritten):
+    """The owner refused a stale ``compression.archive`` before committing (``stale_compaction``).
+
+    The wire carries only the reason string; this restores the domain conflict, so a compressor
+    discards its losing pass exactly as it does in-process instead of flushing it beside the winner.
+    """
+
+    def __init__(self, session_id):
+        HeldRowRewritten.__init__(self, session_id, 'stale_compaction')
 
 
 class WorkerRPCRefused(WorkerPersistenceError):
@@ -547,7 +559,10 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
                     self.journal = candidate
                     results.append(result)
             except Exception as exc:
-                if str(exc) == 'receipt_result_too_large' and len(self.journal['pending']) == 1:
+                pending = self.journal['pending']
+                stale = (type(exc) is WorkerPersistenceError and str(exc) == 'stale_compaction'
+                         and len(pending) == 1 and pending[0]['operation'] == 'compression.archive')
+                if len(pending) == 1 and (stale or str(exc) == 'receipt_result_too_large'):
                     # The owner refused before committing (its sequence is not consumed): the entry
                     # can never be answered, so it leaves the journal instead of being resent forever.
                     # A refused prune is released (the original transcript stays); any other write
@@ -560,7 +575,9 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
                     if refused['operation'] in _CAPACITY_RELEASABLE:
                         self.failure = None
                         self._failure_retryable = False
-                        raise WorkerPersistenceError('receipt_result_too_large') from exc
+                        if stale:
+                            raise WorkerHeldRowRewritten(self.scope.get('session_id')) from exc
+                        raise WorkerPersistenceError(str(exc)) from exc
                 self._record_failure(exc)
                 raise
             self.failure = None

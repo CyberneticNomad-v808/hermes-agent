@@ -8,6 +8,8 @@ known to emit plus ``extra="allow"`` so a new upstream key never trips the stric
 
 from __future__ import annotations
 
+from typing import Literal
+
 from pydantic import Field
 
 from .base import JsonValue, Params, Result, WireEnum
@@ -241,6 +243,9 @@ class CommandsCatalogResult(Result):
     categories: list[CommandCategory] = Field(default_factory=list)
     skills: dict[str, SkillCatalogEntry] = Field(default_factory=dict)
     skill_count: int = 0
+    # Only ever ``true``, and only when the skills could not be read: ``skills`` is then empty or an
+    # earlier list, and nothing else in the answer says so. Omitted on a normal answer and by older gateways.
+    skills_incomplete: Literal[True] | None = None
     warning: str = ""
     # Non-empty when plugin command discovery failed: the plugin list is unknown, not empty.
     plugin_discovery_error: str = ""

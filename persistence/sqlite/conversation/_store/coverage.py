@@ -684,8 +684,8 @@ def _tail_originals(conn, covered_active: list[int], tail: list[dict[str, Any]],
 
     A dict names its row by ``_row_id`` (when that row still holds its payload, or the version its load-time
     snapshot names: a re-render such as gateway timestamps or a merged summary) and the rows it lists in
-    ``_absorbed_row_ids``, else by its uid (same rule), else (a pre-uid dict) by the one row its snapshot names.
-    A dict naming no row at all (a plugin engine's bare copy) then takes the newest covered row still holding its payload that no named dict took: covered
+    ``_absorbed_row_ids``, else by its uid (same rule), else (a pre-uid dict) by the one row its snapshot names, or the row
+    holding its payload at its stored clock tick. A dict naming no row at all (a plugin engine's bare copy) then takes the newest covered row still holding its payload that no named dict took: covered
     rows are only what the compressor saw, so equal text there is this copy, never another surface's append.
     A dict that names no covered row (unpersisted, or its row changed after the load
     and stays live) rewinds nothing: counting the newest covered rows instead would take an unrelated
@@ -712,10 +712,14 @@ def _tail_originals(conn, covered_active: list[int], tail: list[dict[str, Any]],
     rows = {int(row["id"]): row for row in conn.execute(
         f"SELECT * FROM messages WHERE id IN ({_placeholders(covered_active)})", covered_active)} if covered_active else {}
     taken: list[int] = []
-    # Dicts that name a row (id, uid or load snapshot) take theirs first; a dict naming nothing (a plugin engine's
-    # bare copy) then takes the newest covered row still holding its payload, never one a named dict is the copy of.
+    def _names_a_row(m: dict[str, Any]) -> bool:
+        return bool(_ids(m) or message_uid_or_none(m) or m.get(DB_ROW_SNAPSHOT) or m.get("timestamp") is not None)
+
+    # Dicts that name a row (id, uid, load snapshot or stored clock tick) take theirs first; a dict naming nothing
+    # (a plugin engine's bare copy) then takes the newest covered row still holding its payload, never one a named
+    # dict is the copy of.
     held = [m for m in reversed(tail) if isinstance(m, dict)]
-    for message in sorted(held, key=lambda m: not (_ids(m) or message_uid_or_none(m) or m.get(DB_ROW_SNAPSHOT))):
+    for message in sorted(held, key=lambda m: not _names_a_row(m)):
         if ids := _ids(message):
             row_id = message.get("_row_id")
             taken += [i for i in ids if i in rows and i not in taken
@@ -725,6 +729,11 @@ def _tail_originals(conn, covered_active: list[int], tail: list[dict[str, Any]],
         if uid is None and isinstance(message.get(DB_ROW_SNAPSHOT), str):
             # A load snapshot names one version: another row with equal text is a different occurrence.
             named = [i for i, row in rows.items() if i not in taken and _copy_of_current_row(row, message)]
+        elif uid is None and message.get("timestamp") is not None:
+            # A pre-uid load keeps the row's clock tick (``_legacy_coverage_id``): equal text at another tick is
+            # another surface's occurrence.
+            named = [i for i, row in rows.items() if i not in taken and row["timestamp"] == message["timestamp"]
+                     and _same_payload(row, message)]
         else:
             named = [i for i, row in rows.items() if i not in taken and (uid is None or row[MESSAGE_UID] == uid)
                      and _holds_version(row, message)]

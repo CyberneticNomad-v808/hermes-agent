@@ -189,7 +189,7 @@ def _proved_ids(rows: Sequence[_StoredRow], coverage: Optional[HeldCoverage], fl
 
 
 def _tail_originals(rows: Sequence[_StoredRow], covered_active: list[int], tail: Sequence[NewMessage], merged_away: set[int]) -> list[int]:
-    """The covered rows the carried ``tail`` messages are copies of, by each one's own identity (``_tail_originals``): a ``repair_target`` whose row still holds its identity (or the version its ``db_row_snapshot`` names: a re-render) and the ids it lists in ``absorbed_row_ids``, else its uid (same rule), else (a pre-uid message) the one row its ``db_row_snapshot`` names, else (naming nothing: a bare engine copy) the newest covered row holding its identity that no named message took. A message naming no covered row rewinds nothing; only a repaired transcript (rows merged or folded into another held message, or an id-less tail message standing for unnamed rows) keeps the newest-rows count, widened by each merged row."""
+    """The covered rows the carried ``tail`` messages are copies of, by each one's own identity (``_tail_originals``): a ``repair_target`` whose row still holds its identity (or the version its ``db_row_snapshot`` names: a re-render) and the ids it lists in ``absorbed_row_ids``, else its uid (same rule), else (a pre-uid message) the one row its ``db_row_snapshot`` names or the row holding its identity at its clock tick, else (naming nothing: a bare engine copy) the newest covered row holding its identity that no named message took. A message naming no covered row rewinds nothing; only a repaired transcript (rows merged or folded into another held message, or an id-less tail message standing for unnamed rows) keeps the newest-rows count, widened by each merged row."""
     def ids(m: NewMessage) -> list[int]:
         return [int(i) for i in (m.repair_target, *m.absorbed_row_ids) if i is not None and int(i) > 0]
 
@@ -210,7 +210,7 @@ def _tail_originals(rows: Sequence[_StoredRow], covered_active: list[int], tail:
     taken: list[int] = []
     # Named messages (ids, uid or load snapshot) take theirs first; a bare one then takes the newest covered row holding it.
     newest_first = list(tail)[::-1]
-    for m in sorted(newest_first, key=lambda m: not (ids(m) or m.message_uid or m.db_row_snapshot)):
+    for m in sorted(newest_first, key=lambda m: not (ids(m) or m.message_uid or m.db_row_snapshot or m.timestamp is not None)):
         identity = row_identity(m.role, m.content, m.tool_call_id, m.tool_calls)
         if named_ids := ids(m):
             target = None if m.repair_target is None else int(m.repair_target)
@@ -221,6 +221,10 @@ def _tail_originals(rows: Sequence[_StoredRow], covered_active: list[int], tail:
         if uid is None and m.db_row_snapshot is not None:
             # A load snapshot names one version: another row with equal identity is a different occurrence.
             named = [i for i, row in by_id.items() if i not in taken and m.db_row_snapshot == _row_snapshot(row.message)]
+        elif uid is None and m.timestamp is not None:
+            # A pre-uid message keeps its row's clock tick: equal identity at another tick is another occurrence.
+            named = [i for i, row in by_id.items() if i not in taken and row.epoch == float(m.timestamp)
+                     and _stored_identity(row) == identity]
         else:
             named = [i for i, row in by_id.items() if i not in taken and (uid is None or row.message.message_uid == uid)
                      and holds(row, m, identity)]

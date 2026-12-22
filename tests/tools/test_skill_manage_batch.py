@@ -237,6 +237,16 @@ class TestSkillManageBatch(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(self.home, "skills", "blocked")))
         self.assertFalse(os.path.exists(os.path.join(self.home, "skills", "second")))
 
+    def test_blocked_scan_after_create_allows_retry(self):
+        with patch.object(self.smt, "_security_scan_skill", side_effect=[None, "blocked"]):
+            result = self._call("fresh", [
+                {"action": "create", "content": SK.format(n="fresh")},
+                {"action": "patch", "old_string": "Step 1.", "new_string": "Step A."},
+            ])
+        self.assertEqual(result["failed_index"], 1)
+        self.assertIn("blocked", result["error"])
+        self.assertFalse(os.path.exists(os.path.join(self.home, "skills", "fresh")))
+
     def test_operation_exception_rolls_back_creation(self):
         from tools import skill_ledger, skill_usage
 

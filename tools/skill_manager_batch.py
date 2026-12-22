@@ -188,12 +188,16 @@ def _restore_external_bytes(external) -> None:
 
 
 def _remove_created(post_dir, versions):
+    changed = False
     for target, expected in versions.items():
         if not target.is_relative_to(post_dir) or expected is None:
             continue
         actual = _file_version(target)
-        if actual is None or actual != expected:
-            continue  # Already removed, or another writer has since replaced it.
+        if actual is None:
+            continue
+        if actual != expected:
+            changed = True
+            continue
         target.unlink()
         for parent in target.parents:
             if parent == post_dir or not parent.is_relative_to(post_dir):
@@ -202,6 +206,7 @@ def _remove_created(post_dir, versions):
                 parent.rmdir()
     with suppress(OSError):
         post_dir.rmdir()
+    return changed
 
 
 def _restore_existing(directory, claim, snap, external):
@@ -280,13 +285,17 @@ def _batch_mutation(directory: Path, target: Path, action: str, label: str):
     if writes is None:
         if action != "remove_file":
             mkdir_under_hermes_home(target.parent)
-        yield
+        yield False
         return
+    relative = target.relative_to(directory)
+    directory = directory.resolve()
+    target = directory / relative
+    before = _file_version(target)
     if action == "create":
         writes.created[directory] = _provider_claim(directory)
     if directory in writes.created:
         if (_provider_changed(writes.created[directory], directory)
-                or _file_version(target) != writes.versions.get(target)):
+                or before != writes.versions.get(target)):
             raise OSError(f"Concurrent change to {label}; refusing to overwrite it")
     missing = []
     for parent in target.parents:
@@ -299,11 +308,21 @@ def _batch_mutation(directory: Path, target: Path, action: str, label: str):
         # A fallback copy can fail after modifying bytes. Keep the observed
         # version even on exceptional exit, before releasing the lock.
         writes.events.append((directory, action, label))
+        completed = False
         try:
-            yield
+            yield directory in writes.created
+            completed = True
         finally:
+            try:
+                after = _file_version(target)
+            except KeyboardInterrupt:
+                if directory in writes.created:
+                    writes.versions[target] = _file_version(target)
+                raise
             if directory in writes.created:
-                writes.versions[target] = _file_version(target)
+                writes.versions[target] = after
+            elif not completed and after == before and not target.is_symlink():
+                writes.events.pop()
     except BaseException:
         for parent in missing:
             with suppress(OSError):
@@ -314,7 +333,7 @@ def _batch_mutation(directory: Path, target: Path, action: str, label: str):
 def _rollback_writes(snapshots, writes, claims):
     # A newly created skill can be addressed by its display name in a later
     # operation. Its initial display-name lookup did not identify this folder.
-    owners = {claim[0]: name for name, claim in claims.items()}
+    owners = {claim[2]: name for name, claim in claims.items()}
     applied = []
     skipped = []
     for directory, action, label in writes.events:
@@ -340,7 +359,7 @@ def _rollback(snapshots, results, claims, writes):
     for applied in by_target.values():
         nm = applied[0]["name"]
         pre_dir, snap, external = snapshots[nm]
-        directory, claim, _ = claims[nm]
+        directory, claim, physical = claims[nm]
         try:
             if snap is not None:
                 restored = pre_dir == directory and _restore_existing(
@@ -350,9 +369,9 @@ def _rollback(snapshots, results, claims, writes):
                     # A blocked scan may already have removed the adopted directory.
                     if not os.path.lexists(directory):
                         continue  # A blocked scan already removed the adopted directory.
-                    restored = not _provider_changed(writes.created[directory], directory)
-                    if restored:
-                        _remove_created(directory, writes.versions)
+                    restored = not _provider_changed(writes.created[physical], directory)
+                    if restored and _remove_created(physical, writes.versions):
+                        notes.append(f"ROLLBACK INCOMPLETE for '{nm}': kept independently changed files")
             else:
                 restored = False
             if not restored:

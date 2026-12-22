@@ -461,13 +461,16 @@ def _guarded_write(name: str, skill_dir: Path, target: Path, action: str, label:
         with skill_file_lock(provenance.lock_path()):
             provenance.refuse(skill_dir, target, name=name if action == 'create' else None)
             claim = _provider_claim(skill_dir)
-            with _batch_mutation(skill_dir, target, action, label):
+            with _batch_mutation(skill_dir, target, action, label) as batch_created:
                 atomic_write_text(target, content, preserve_mode=True, create_mode=0o644)
     except provenance.CatalogError as exc:
         return _err(str(exc))
     scan_error = _security_scan_skill(skill_dir, baseline, scope)
     if not scan_error:
         return None
+    if batch_created:
+        # Only the batch knows whether this file still belongs to its write.
+        return _err(scan_error)
     try:
         with skill_file_lock(provenance.lock_path()):
             # Edit permission on a new provider publication cannot authorize restoring old bytes.

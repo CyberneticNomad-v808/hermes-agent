@@ -324,7 +324,7 @@ def _scan_owed(scopes: list[tuple]) -> dict[tuple, bool]:
     Readable means the menu's own scan works: it reads each file again after the (cached) skill listing."""
     from agent import skill_commands
     from agent.runtime_cwd import reset_session_cwd, set_session_cwd
-    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+    from agent.runtime_scope import bind_profile_scope
     from tools import skills_tool
     scanned: dict[tuple, bool] = {}
     deadline = time.monotonic() + _SETTLE_BUDGET_S
@@ -332,10 +332,9 @@ def _scan_owed(scopes: list[tuple]) -> dict[tuple, bool]:
         for home, project in scopes:
             if scanned and time.monotonic() >= deadline:
                 break
-            home_token = set_hermes_home_override(home)
             cwd_token = set_session_cwd(project or os.path.sep)
             try:
-                with skill_commands.watch_scan_failures() as failures:
+                with bind_profile_scope(home, hydrate_secrets=False), skill_commands.watch_scan_failures() as failures:
                     skill_commands.scan_skill_commands(reuse_parses=True, publish=False)
                 scanned[home, project] = not failures
             except Exception:  # health: allow BLE001 -- still unreadable: asked again when its turn comes round
@@ -343,7 +342,6 @@ def _scan_owed(scopes: list[tuple]) -> dict[tuple, bool]:
                 scanned[home, project] = False
             finally:
                 reset_session_cwd(cwd_token)
-                reset_hermes_home_override(home_token)
     return scanned
 
 

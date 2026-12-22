@@ -374,6 +374,26 @@ def _matching_active_ids(holder: StoreHolder, conn, session_id: str, message: di
         (session_id, message.get("role"), stored)).fetchall()]
 
 
+def _held_row_matches(
+    holder: StoreHolder, conn, session_id: str, message: dict[str, Any], claimed: set[int],
+) -> Optional[list[int]]:
+    """Unclaimed active rows equal to *message*, narrowed to the one its ``message_uid`` names; None when stale.
+
+    Equal text alone cannot tell a repeated exchange, or an older copy another dict already names,
+    from the held row. The uid only picks among rows whose role and text equal the dict: when it
+    names an active row that no longer does (rewritten, re-roled), the dict is stale and proves nothing.
+    """
+    matches = [row_id for row_id in _matching_active_ids(holder, conn, session_id, message)
+               if row_id not in claimed]
+    uid = message_uid_or_none(message)
+    named = [int(row["id"]) for row in conn.execute(
+        "SELECT id FROM messages WHERE session_id = ? AND active = 1 AND message_uid = ? LIMIT 2",
+        (session_id, uid)).fetchall()] if uid else []
+    if len(named) != 1:
+        return matches
+    return named if named[0] in matches else None
+
+
 def _matching_retired_ids(
     holder: StoreHolder, conn, session_id: str, retired: dict[str, Any], watermark: Optional[int] = None,
 ) -> list[int]:
@@ -510,8 +530,8 @@ def _proved_coverage(
         run = _merged_user_run(holder, conn, session_id, message, watermark)
         if run is None or (message.get(MERGED_DURABLE_ROWS) and not run):
             return None
-        matches = [] if run else _matching_active_ids(holder, conn, session_id, message)
-        if len(matches) > 1 or (
+        matches = [] if run else _held_row_matches(holder, conn, session_id, message, set(proved))
+        if matches is None or len(matches) > 1 or (
                 message.get(_DB_PERSISTED_MARKER) and len(matches) != 1 and not run):
             return None
         proved.extend(matches or run)

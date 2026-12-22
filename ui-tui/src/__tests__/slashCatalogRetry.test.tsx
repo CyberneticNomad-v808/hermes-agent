@@ -10,9 +10,8 @@ import { $slashCatalog, refreshSlashCatalogOnSkillsChange, setSlashCatalog, useS
 import { patchUiState, resetUiState } from '../app/uiStore.js'
 import { useComposerState } from '../app/useComposerState.js'
 
-type Reply = CommandsCatalogResponse & { skills_incomplete?: boolean }
 
-const reply = (skills: string[], incomplete?: boolean): Reply => ({
+const reply = (skills: string[], incomplete?: true): CommandsCatalogResponse => ({
   canon: Object.fromEntries(skills.map(skill => [skill, skill])),
   pairs: skills.map(skill => [skill, 'skill']),
   skill_count: skills.length,
@@ -22,7 +21,7 @@ const reply = (skills: string[], incomplete?: boolean): Reply => ({
 /** The real composer, completion and catalog hooks in one Ink app, over a gateway whose
  *  `commands.catalog` answers are released by hand. */
 function mountTui() {
-  const pending: { release: (r: null | Reply) => void; sid: unknown }[] = []
+  const pending: { release: (r: null | CommandsCatalogResponse) => void; sid: unknown }[] = []
   let requests = 0
   let clock = 0
   const realNow = performance.now.bind(performance)
@@ -64,7 +63,7 @@ function mountTui() {
     advance: (ms: number) => { clock += ms },
     notice: () => refreshSlashCatalogOnSkillsChange({ type: 'skills.changed' }, rpc, setSlashCatalog),
     pending,
-    release: async (r: null | Reply) => { pending.shift()!.release(r); await settle() },
+    release: async (r: null | CommandsCatalogResponse) => { pending.shift()!.release(r); await settle() },
     requests: () => requests,
     settle,
     type: async (...inputs: string[]) => {
@@ -122,7 +121,7 @@ describe('slash catalog in a mounted composer', () => {
     tui.advance(30_000)
     await tui.type('', '/')
     expect(tui.requests()).toBe(4)
-    await tui.release(reply(['/kept', '/back'], false))
+    await tui.release(reply(['/kept', '/back']))
     expect(shown()).toEqual(['/kept', '/back'])
 
     tui.advance(600_000)

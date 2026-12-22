@@ -18,6 +18,7 @@ import sys
 import threading
 import time
 from hermes_dir_acl import make_user_dir
+from persistence.core.errors import HeldRowRewritten
 from persistence.workers.vocabulary import RECEIPT_PAYLOAD_MAX_BYTES
 
 # The owner listener's WebSocket frame cap (hermes_cli/web_server_boundary.py).
@@ -78,6 +79,17 @@ def apply_row_annotations(messages, annotations):
 
 class WorkerPersistenceError(RuntimeError):
     pass
+
+
+class WorkerHeldRowRewritten(WorkerPersistenceError, HeldRowRewritten):
+    """The owner refused a stale ``compression.archive`` before committing (``stale_compaction``).
+
+    The wire carries only the reason string; this restores the domain conflict, so a compressor
+    discards its losing pass exactly as it does in-process instead of flushing it beside the winner.
+    """
+
+    def __init__(self, session_id):
+        HeldRowRewritten.__init__(self, session_id, 'stale_compaction')
 
 
 class WorkerRPCRefused(WorkerPersistenceError):
@@ -563,6 +575,8 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
                     if refused['operation'] in _CAPACITY_RELEASABLE:
                         self.failure = None
                         self._failure_retryable = False
+                        if stale:
+                            raise WorkerHeldRowRewritten(self.scope.get('session_id')) from exc
                         raise WorkerPersistenceError(str(exc)) from exc
                 self._record_failure(exc)
                 raise

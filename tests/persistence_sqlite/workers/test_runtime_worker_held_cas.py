@@ -54,12 +54,12 @@ def test_slim_held_rows_still_refuse_a_rewritten_row(worker):
     assert [m['content'] for m in rows] == ['question', 'answer', 'next']
 
 
-def test_stale_archive_releases_the_journal_and_lease(worker):
+def _owner_wire(persistence, store):
+    """The worker's RPC through the gateway's ``worker.persist`` boundary: an owner refusal arrives
+    as the reason string alone, exactly as ``WorkerRPC`` raises it from the JSON-RPC error."""
     from agent.runtime_session_store import WorkerPersistenceError
     from gateway.session_worker import persist_tracked
     from persistence.core.errors import AuthorityRefusal
-
-    persistence, store = worker
 
     def rpc(method, **params):
         try:
@@ -68,14 +68,89 @@ def test_stale_archive_releases_the_journal_and_lease(worker):
             raise WorkerPersistenceError(exc.reason) from exc
 
     store.rpc = rpc
+
+
+def _lost_race(store):
+    """Rows this worker holds, then another surface's compaction wins before this one commits."""
+    from agent.context_compressor import stamp_db_persisted_markers
+    store.append_messages_batch('owned', [{'role': 'user', 'content': 'old'},
+                                          {'role': 'assistant', 'content': 'answer'},
+                                          {'role': 'user', 'content': 'next'}])
+    held = store.get_messages_as_conversation('owned', repair_alternation=True)
+    stamp_db_persisted_markers(held)
+    return held
+
+
+def test_stale_micro_compaction_over_the_wire_is_discarded_and_the_next_flush_keeps_the_winner(worker):
+    from agent.context_compressor import ContextCompressor
+    from agent.session_persistence import SessionPersistenceMixin
+
+    persistence, store = worker
+    _owner_wire(persistence, store)
+    held = _lost_race(store)
+    cc = object.__new__(ContextCompressor)
+    cc._session_db, cc._session_id = store, 'owned'
+    skip, watermark = cc._micro_start_watermark(held)
+    assert not skip and watermark
+    store.archive_and_compact('owned', [{'role': 'user', 'content': 'winner'}])
+    cc._micro_compact_rolling_summary = 'LOSER'
+    result = cc._splice_micro_compact_result(held, 1, 2)
+    assert cc._sync_micro_compact_to_db(result, held=held, start_watermark=watermark) is False
+    assert store.failure is None and not store.journal['pending']
+    agent = SessionPersistenceMixin()
+    agent._session_db, agent.session_id, agent._session_db_created = store, 'owned', True
+    agent._flush_messages_to_session_db_unlocked(held, held)
+    assert [m['content'] for m in store.get_messages_as_conversation('owned')] == ['winner']
+
+
+def test_stale_proactive_prune_over_the_wire_skips_and_leaves_the_store_writable(worker, tmp_path, monkeypatch):
+    import json
+    from unittest.mock import patch
+
+    from agent.context_compressor import ContextCompressor, stamp_db_persisted_markers
+
+    monkeypatch.setenv('HERMES_HOME', str(tmp_path))
+    persistence, store = worker
+    _owner_wire(persistence, store)
+    rows = [{'role': 'user', 'content': 'read them'}]
+    for i in range(8):
+        call = {'id': f'call_{i}', 'type': 'function', 'function': {'name': 'read_file', 'arguments': json.dumps({'path': f'f{i}'})}}
+        rows += [{'role': 'assistant', 'content': '', 'tool_calls': [call]},
+                 {'role': 'tool', 'tool_call_id': f'call_{i}', 'content': f'{i}\n' + 'x' * 12_000}]
+    store.append_messages_batch('owned', [dict(m) for m in rows])
+    held = [{'role': 'system', 'content': 'sys'}, *store.get_messages_as_conversation('owned', repair_alternation=True)]
+    stamp_db_persisted_markers(held[1:])
+    with patch('agent.context_compressor.get_model_context_length', return_value=1_000_000):
+        cc = ContextCompressor(model='test', quiet_mode=True, protect_first_n=2, protect_last_n=4,
+                               proactive_prune_tokens=1_000, proactive_prune_min_result_chars=1_000,
+                               proactive_prune_min_reclaim_tokens=1_000)
+    cc.bind_session_state(session_db=store, session_id='owned')
+    store.archive_and_compact('owned', [{'role': 'user', 'content': 'winner'}])
+    pruned, count = cc.prune_tool_results_only(held, current_tokens=100_000)
+    assert (pruned, count) == (held, 0)
+    # A known refusal wrote nothing, so the originals it archived for the stubs are retired too.
+    assert not any((tmp_path / 'cache' / 'pruned').glob('*'))
+    assert store.failure is None and not store.journal['pending']
+    store.append_messages_batch('owned', [{'role': 'assistant', 'content': 'after'}])
+    assert [m['content'] for m in store.get_messages_as_conversation('owned')] == ['winner', 'after']
+
+
+def test_stale_archive_releases_the_journal_and_lease(worker):
+    from agent.runtime_session_store import WorkerPersistenceError
+    from persistence.core.errors import HeldRowRewritten
+
+    persistence, store = worker
+    _owner_wire(persistence, store)
     _flushed(store, 'answer')
     held = store.get_messages_as_conversation('owned', repair_alternation=True)
     store.archive_and_compact('owned', [{'role': 'user', 'content': 'first summary'}])
     assert store.try_acquire_compression_lock('owned', 'second')
     seq = store.journal['next_sequence']
-    with pytest.raises(WorkerPersistenceError, match='stale_compaction'):
+    with pytest.raises(WorkerPersistenceError, match='stale_compaction') as refused:
         store.archive_and_compact('owned', [{'role': 'user', 'content': 'stale summary'}],
                                   lock_holder='second', covered_ids=[], unresolved_held=held)
+    # The compressors read the typed conflict, so the losing pass is discarded rather than flushed.
+    assert isinstance(refused.value, HeldRowRewritten)
     assert store.failure is None and not store.journal['pending'] and store.journal['next_sequence'] == seq
     store.release_compression_lock('owned', 'second')
     assert store.get_compression_lock_holder('owned') is None

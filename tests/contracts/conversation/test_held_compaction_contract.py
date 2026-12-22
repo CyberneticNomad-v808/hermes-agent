@@ -158,6 +158,20 @@ def test_a_bare_carried_copy_rewinds_the_original_it_repeats(backend, scope_a):
     assert {states[q1.id], states[a1.id], states[q2.id]} == {RowVisibility.COMPACTION_ARCHIVED}
 
 
+def test_a_re_rendered_tail_copy_rewinds_the_unchanged_row_its_snapshot_names(backend, scope_a):
+    repo = backend.open(scope_a).messages
+    q1, a1 = _seed(repo, _msg("q1", 0), _msg("a1", 1, "assistant"))
+    q2, a2 = repo.append_batch(SESSION, [_msg("q2", 2), _msg("a2", 3, "assistant")]).outcomes
+    # The gateway prefixed q2 with its timestamp in memory; the row and the load's snapshot of it are unchanged.
+    stamped = _msg("[Tue 10:00] q2", 2, message_uid=q2.message_uid, db_row_snapshot=q2.db_row_snapshot)
+    repo.compact(SESSION, [_msg("SUMMARY", 5), stamped, _msg("a2", 3, "assistant", message_uid=a2.message_uid)],
+                 watermark=repo.active_watermark(SESSION), carried_tail_count=2,
+                 coverage=HeldCoverage(covered_ids=(q1.id, a1.id, q2.id, a2.id)))
+    states = _states(repo)
+    assert (states[q2.id], states[a2.id]) == (RowVisibility.REWOUND, RowVisibility.REWOUND)
+    assert (states[q1.id], states[a1.id]) == (RowVisibility.COMPACTION_ARCHIVED, RowVisibility.COMPACTION_ARCHIVED)
+
+
 def test_a_named_proof_never_clones_a_second_model_switch(backend, scope_a):
     repo = backend.open(scope_a).messages
     orig = _seed(repo, _msg("Q", 1), _msg("A", 2, "assistant"))

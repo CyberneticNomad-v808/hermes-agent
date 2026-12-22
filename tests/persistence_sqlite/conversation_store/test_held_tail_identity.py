@@ -47,3 +47,28 @@ def test_tail_rewinds_only_rows_its_dicts_name(backend, scope_a, named):
     assert recall.count("Q") == 1 and recall.count("A") == 1
     assert "edited" in recall
     assert recall.count("answer") == 1
+
+
+@pytest.mark.parametrize("rewrite", [
+    pytest.param(lambda text: f"[Tue 2026-12-22 10:00] {text}", id="gateway_timestamp"),
+    pytest.param(lambda text: f"[Summary of earlier turns]\n\n{text}", id="summary_merged_in"),
+])
+def test_a_rewritten_tail_copy_rewinds_its_unchanged_row(backend, scope_a, rewrite):
+    store = backend.open(scope_a)
+    db = store.holder()
+    create_session(db, "sid", source="test")
+    for role, content in ROWS:
+        append_message(db, "sid", role, content)
+    held = get_messages_as_conversation(db, "sid", repair_alternation=True)  # snapshot-stamped, as the gateway loads
+    held[2] = {**held[2], "content": rewrite(held[2]["content"])}  # an in-memory re-render; the row is unchanged
+    watermark = get_active_message_watermark(db, "sid")
+
+    covered, unresolved = coverage_for_commit(db, "sid", held, persistence=store)
+    tail = [_fresh_compaction_message_copy(m) for m in held[-2:]]
+    archive_and_compact(db, "sid", [{"role": "user", "content": "S"}, *tail], watermark=watermark,
+                        tail_count=2, covered_ids=covered, unresolved_held=unresolved)
+
+    # The live copy stands for the row: its original is rewound, not left in recall beside it.
+    copies = db._conn.execute("SELECT active, compacted FROM messages WHERE message_uid = ? ORDER BY id",
+                              (held[2]["message_uid"],)).fetchall()
+    assert sorted(tuple(row) for row in copies) == [(0, 0), (1, 0)]

@@ -672,11 +672,18 @@ def _carried_tail_window(conn, session_id: str, compacted_messages: list[dict[st
     return window[::-1]
 
 
+def _holds_version(row, message: dict[str, Any]) -> bool:
+    """Whether *message* is a copy of *row* as stored now: an equal payload, or a re-render (gateway timestamps,
+    a summary merged in) whose load-time snapshot still equals the row's version."""
+    return _same_payload(row, message) or _copy_of_current_row(row, message)
+
+
 def _tail_originals(conn, covered_active: list[int], tail: list[dict[str, Any]], merged_away: set[int]) -> list[int]:
     """The summarized rows the carried *tail* dicts are copies of, by each dict's own identity.
 
-    A dict names its row by ``_row_id`` (when that row still holds its payload) and the rows it lists in
-    ``_absorbed_row_ids``, else by its uid. A dict naming no row at all (a plugin engine's bare copy, or a
+    A dict names its row by ``_row_id`` (when that row still holds its payload, or the version its load-time
+    snapshot names: a re-render such as gateway timestamps or a merged summary) and the rows it lists in
+    ``_absorbed_row_ids``, else by its uid (same rule). A dict naming no row at all (a plugin engine's bare copy, or a
     pre-uid dict) then takes the newest covered row still holding its payload that no named dict took: covered
     rows are only what the compressor saw, so equal text there is this copy, never another surface's append.
     A dict that names no covered row (unpersisted, or its row changed after the load
@@ -711,11 +718,11 @@ def _tail_originals(conn, covered_active: list[int], tail: list[dict[str, Any]],
         if ids := _ids(message):
             row_id = message.get("_row_id")
             taken += [i for i in ids if i in rows and i not in taken
-                      and (i != row_id or _same_payload(rows[i], message))]
+                      and (i != row_id or _holds_version(rows[i], message))]
             continue
         uid = message_uid_or_none(message)
         named = [i for i, row in rows.items() if i not in taken and (uid is None or row[MESSAGE_UID] == uid)
-                 and _same_payload(row, message)]
+                 and _holds_version(row, message)]
         if named and (uid is None or len(named) == 1):
             taken.append(max(named))
     return taken

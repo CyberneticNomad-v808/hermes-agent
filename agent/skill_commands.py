@@ -54,6 +54,9 @@ _skill_commands_sig_by_key: dict[tuple, Optional[tuple]] = {}
 # changing (Kanban toggled, an app installed), so a lookup re-asks them before reusing the map.
 _OfferGates = dict[str, tuple[dict[str, Any], bool]]
 _skill_command_gates_by_key: dict[tuple, _OfferGates] = {}
+# Scopes (same key) whose scan failed with no earlier map to serve: the client was handed an empty list.
+# Still watched, so it hears when the skills are readable; the next good scan removes the entry.
+_unserved_scopes: dict[tuple, None] = {}
 # Parsed profile-global skill commands keyed by (platform, home):
 #   (profile_sig, {skill_md_path_str: (frontmatter, name, description) | None})
 # Entries are unfiltered parses: platform/environment/app gates, the disabled set and collisions are
@@ -549,7 +552,10 @@ def scan_skill_commands(*, reuse_parses: bool = False) -> dict[str, dict[str, An
         if not scan_ok:
             # No answer is not an empty answer: whatever was published stays, with its own signature and
             # verdicts, so the next lookup scans again.
+            if key not in _skill_commands_by_key:
+                _publish_scope(_unserved_scopes, key)
             return _skill_commands_by_key.get(key, {})
+        _unserved_scopes.pop(key, None)
         if profile_sig is not None and (new_profile_entries or cached_profile is None):
             existing = _profile_skill_commands_by_key.get(profile_key)
             merged = dict(existing[1]) if (existing is not None and existing[0] == profile_sig) else {}
@@ -587,7 +593,7 @@ def _publish_scope(table: Optional[dict], key: tuple, value: Any = None) -> None
     while len(_scope_recency) > _MAX_CACHED_SCOPES:
         stale = next(iter(_scope_recency))
         for scoped in (_scope_recency, _skill_commands_by_key, _skill_commands_sig_by_key,
-                       _skill_command_gates_by_key, _last_interactive_skill_commands_by_key):
+                       _skill_command_gates_by_key, _unserved_scopes, _last_interactive_skill_commands_by_key):
             scoped.pop(stale, None)
 
 
@@ -595,11 +601,11 @@ def _recent_watched_scopes() -> list[tuple[str, Optional[str]]]:
     """Up to ``_MAX_WATCHED_SCOPES`` unique ``(home, project)`` scopes, preferring most recently
     used ones from ``_scope_recency`` and sorted for deterministic signature ordering."""
     with _publish_lock:
-        live = set(_skill_commands_by_key)
+        live = dict.fromkeys([*_skill_commands_by_key, *_unserved_scopes])
         ordered = [k for k in reversed(_scope_recency) if k in live]
         if len(ordered) < len(live):
             seen_keys = set(ordered)
-            ordered.extend(k for k in _skill_commands_by_key if k not in seen_keys)
+            ordered.extend(k for k in live if k not in seen_keys)
     chosen: list[tuple[str, Optional[str]]] = []
     seen_scopes: set[tuple[str, Optional[str]]] = set()
     for _platform, home, project in ordered:
@@ -622,12 +628,15 @@ def published_scope_baseline_differs(home: str, project: Optional[str], live: An
 
     The change watcher only diffs scopes it already signed on its previous poll; a scope a client
     fetched (publishing its map) just before a skill landed is new to the watcher, so the published
-    baseline is the only record of what that client saw. False when no baseline exists or any
-    baseline matches. Baselines published under another messaging platform carry that platform's
-    ``platform_disabled`` set, so only their tree and OS components are compared.
+    baseline is the only record of what that client saw. A scope whose scan failed differs as soon as it
+    is readable; otherwise False when no baseline exists or any baseline matches. Baselines published
+    under another messaging platform carry that platform's ``platform_disabled`` set, so only their tree
+    and OS components are compared.
     """
     ambient = _resolve_skill_commands_platform()
     with _publish_lock:
+        if live is not None and any(key[1:] == (home, project) for key in _unserved_scopes):
+            return True
         baselines = [(platform, sig) for (platform, h, p), sig in _skill_commands_sig_by_key.items()
                      if h == home and p == project and sig is not None]
     if not baselines:
@@ -666,9 +675,10 @@ def published_offer_rows() -> tuple:
 
 
 def published_offer_differs(home: str, spec_key: Optional[str], live: Any) -> bool:
-    """Whether a gate the watcher had not signed yet already moved since its map was published."""
+    """Whether a gate the watcher had not signed yet already moved since any map was published: another
+    platform's or repo's up-to-date map does not make a stale one current."""
     found = _published_offer_gates().get((home, spec_key or ""))
-    return found is not None and live not in found[1]
+    return found is not None and any(offered is not live for offered in found[1])
 
 
 def published_scopes_signature() -> tuple:
@@ -679,11 +689,16 @@ def published_scopes_signature() -> tuple:
     project skills) a viewer is looking at. The change watcher (``skills.changed``) compares this, so
     an install in a session's repo B notifies viewers even when the gateway was launched in repo A.
     Only command maps/catalogs refetch; a conversation's stored system prompt is never rebuilt.
+
+    An unserved scope's row is marked while it is readable: the files may be exactly as they were on the
+    previous poll, and the client that was handed an empty list must still be told.
     """
     from agent.runtime_cwd import reset_session_cwd, set_session_cwd
     from hermes_constants import reset_hermes_home_override, set_hermes_home_override
     from tools.skills_tool import root_signature_memo
     scopes = _recent_watched_scopes()
+    with _publish_lock:
+        unserved = {key[1:] for key in _unserved_scopes}
 
     # One memo for the whole pass: scopes of the same profile share that profile's skills root, and
     # re-walking it per scope cost 27x the walk on a gateway serving many profiles (#146538).
@@ -694,7 +709,8 @@ def published_scopes_signature() -> tuple:
             # No project: an empty session cwd would fall back to the process cwd; "/" resolves no repo.
             cwd_token = set_session_cwd(project or os.path.sep)
             try:
-                rows.append((home, project, _skill_dirs_signature()))
+                sig = _skill_dirs_signature()
+                rows.append((home, project, ("unserved", sig) if sig is not None and (home, project) in unserved else sig))
             finally:
                 reset_session_cwd(cwd_token)
                 reset_hermes_home_override(home_token)

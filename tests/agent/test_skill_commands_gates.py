@@ -137,16 +137,18 @@ def test_one_unreadable_gate_hides_only_its_own_skill_and_recovers(gated_home, m
     assert {s["name"] for s in st.find_all_skills()} == {"plain", "needs-app"}
 
 
-def test_an_offer_flip_notifies_open_slash_menus_once(gated_home, monkeypatch):
-    """The change watcher sees a verdict move with no file changing, for disk and plugin skills, whether
-    or not a dispatch already re-selected the map; publishing the map itself is not a change."""
+@pytest.fixture
+def skills_watch(monkeypatch):
+    """The gateway's real change watcher, polling ``skills.changed`` only: ``polled(now)`` -> events sent."""
     import agent.skill_commands as sc
-    import tools.skills_tool as st
     from tui_gateway import server
     watcher = vars(server)  # watcher functions are assembled at runtime
 
-    ready, events = [False], []
-    monkeypatch.setattr(st, "skill_matches_apps", lambda fm: not fm.get("requires_apps") or ready[0])
+    events = []
+    # Only this test's menus are open: another profile's gate flipping would send the event for them.
+    for name in ("_skill_commands_by_key", "_skill_commands_sig_by_key", "_skill_command_gates_by_key",
+                 "_unserved_scopes", "_scope_recency"):
+        monkeypatch.setattr(sc, name, {}, raising=False)
     for name in ("_change_sigs", "_change_checked_at", "_change_broadcast_at", "_change_backoff"):
         monkeypatch.setattr(server, name, {})
     monkeypatch.setattr(server, "_CHANGE_WATCHES", {"skills.changed": watcher["_CHANGE_WATCHES"]["skills.changed"]})
@@ -156,6 +158,19 @@ def test_an_offer_flip_notifies_open_slash_menus_once(gated_home, monkeypatch):
         events.clear()
         watcher["_broadcast_watched_changes"](now=now)
         return list(events)
+
+    return polled
+
+
+def test_an_offer_flip_notifies_open_slash_menus_once(gated_home, monkeypatch, skills_watch):
+    """The change watcher sees a verdict move with no file changing, for disk and plugin skills, whether
+    or not a dispatch already re-selected the map; publishing the map itself is not a change."""
+    import agent.skill_commands as sc
+    import tools.skills_tool as st
+    from tui_gateway import server
+
+    polled, ready = skills_watch, [False]
+    monkeypatch.setattr(st, "skill_matches_apps", lambda fm: not fm.get("requires_apps") or ready[0])
 
     assert polled(0.0) == []
     sc.get_interactive_skill_commands()
@@ -167,8 +182,70 @@ def test_an_offer_flip_notifies_open_slash_menus_once(gated_home, monkeypatch):
     assert polled(300.0) == []
     ready[0] = False
     assert polled(400.0) == ["skills.changed"]  # nobody looked anything up
+    sc.get_interactive_skill_commands()
 
     # A flip between a client's first catalog and the watcher's first sight of its gates.
-    watcher["_change_sigs"]["skills.changed"] = ()
+    vars(server)["_change_sigs"]["skills.changed"] = ()
     ready[0] = True
     assert polled(500.0) == ["skills.changed"]
+
+
+@pytest.mark.parametrize("stale_first", [True, False])
+def test_a_current_menu_does_not_hide_a_stale_one_at_the_first_poll(gated_home, monkeypatch, skills_watch, stale_first):
+    """Two menus of one profile built on either side of a flip, before the watcher first saw the gate."""
+    import agent.skill_commands as sc
+    import tools.skills_tool as st
+
+    ready = [False]
+    monkeypatch.setattr(st, "skill_matches_apps", lambda fm: not fm.get("requires_apps") or ready[0])
+    assert skills_watch(0.0) == []
+    for platform, offered in (("cli", False), ("telegram", True)):
+        ready[0] = offered
+        monkeypatch.setenv("HERMES_PLATFORM", platform)
+        assert ("/needs-app" in sc.get_skill_commands()) is offered
+    ready[0] = stale_first  # which of the two is out of date now
+    assert skills_watch(100.0) == ["skills.changed"]
+    assert skills_watch(200.0) == []  # said once, though the stale menu was never fetched again
+
+
+@pytest.mark.parametrize("reload", [False, True], ids=["first-scan", "reload"])
+@pytest.mark.parametrize("polled_while_unreadable", [True, False])
+def test_a_scope_whose_scan_failed_hears_when_its_skills_are_back(
+    gated_home, monkeypatch, skills_watch, tmp_path, reload, polled_while_unreadable,
+):
+    """The client holds the empty list it was given, so recovery must be announced although no file moved."""
+    import agent.skill_commands as sc
+    import tools.skills_tool as st
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+    real_roots, home, broken = st.skill_search_dirs, sc._resolve_skill_commands_home(), [False]
+
+    def roots():
+        if broken[0] and sc._resolve_skill_commands_home() == home:
+            raise PermissionError("mount briefly gone")
+        return real_roots()
+
+    monkeypatch.setattr(st, "skill_search_dirs", roots)
+
+    def poll(now):  # the gateway was launched in another profile
+        token = set_hermes_home_override(tmp_path / "launch")
+        try:
+            return skills_watch(now)
+        finally:
+            reset_hermes_home_override(token)
+
+    if reload:
+        assert "/plain" in sc.get_skill_commands()
+    assert poll(0.0) == []
+    broken[0] = True
+    if reload:
+        sc.reload_skills()
+    assert sc.get_skill_commands() == {}
+    if polled_while_unreadable:
+        poll(100.0)
+    broken[0] = False
+    assert poll(200.0) == ["skills.changed"]
+    assert poll(300.0) == []  # nobody refetched: not repeated
+    assert "/plain" in sc.get_skill_commands()
+    poll(400.0)
+    assert poll(500.0) == []

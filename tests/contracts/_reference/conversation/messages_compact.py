@@ -170,15 +170,35 @@ def _proved_ids(rows: Sequence[_StoredRow], coverage: Optional[HeldCoverage], fl
     return list(dict.fromkeys(proved)), merged_away
 
 
-def _tail_originals(covered_active: list[int], tail_count: int, merged_away: set[int]) -> list[int]:
-    """The newest covered rows behind the ``tail_count`` carried rows (``_tail_originals``): a row merged into another held message widens the window by one."""
-    width = tail_count
-    while True:
-        window = covered_active[-width:]
-        need = tail_count + sum(1 for row_id in window if row_id in merged_away)
-        if need <= width or width >= len(covered_active):
-            return window
-        width = need
+def _tail_originals(rows: Sequence[_StoredRow], covered_active: list[int], tail: Sequence[NewMessage], merged_away: set[int]) -> list[int]:
+    """The covered rows the carried ``tail`` messages are copies of, by each one's own identity (``_tail_originals``): a ``repair_target`` whose row still holds its identity and the ids it lists in ``absorbed_row_ids``, else its uid, else (no uid) the newest uid-less covered row holding its identity. A message naming no covered row rewinds nothing; only a repaired transcript (rows merged or folded into another held message, or an id-less tail message standing for unnamed rows) keeps the newest-rows count, widened by each merged row."""
+    def ids(m: NewMessage) -> list[int]:
+        return [int(i) for i in (m.repair_target, *m.absorbed_row_ids) if i is not None and int(i) > 0]
+
+    if merged_away or any(not ids(m) and (m.merged_durable_rows or m.unnamed_durable_rows) for m in tail):
+        width = len(tail)
+        while True:
+            window = covered_active[-width:]
+            need = len(tail) + sum(1 for row_id in window if row_id in merged_away)
+            if need <= width or width >= len(covered_active):
+                return window
+            width = need
+    covered = set(covered_active)
+    by_id = {row.id: row for row in rows if row.id in covered}
+    taken: list[int] = []
+    for m in reversed(tail):
+        identity = row_identity(m.role, m.content, m.tool_call_id, m.tool_calls)
+        if named_ids := ids(m):
+            target = None if m.repair_target is None else int(m.repair_target)
+            taken += [i for i in named_ids if i in by_id and i not in taken
+                      and (i != target or _stored_identity(by_id[i]) == identity)]
+            continue
+        uid = m.message_uid or None
+        named = [i for i, row in by_id.items() if i not in taken and (row.message.message_uid or None) == uid
+                 and _stored_identity(row) == identity]
+        if named and (uid is None or len(named) == 1):
+            taken.append(max(named))
+    return taken
 
 
 def held_mismatches(transcript: Optional[_Transcript], held: Sequence[HeldMessage]) -> list[int]:
@@ -350,7 +370,9 @@ def _superseded(active: Sequence[_StoredRow], replacement: Sequence[NewMessage],
     claimed, weak = _carried_tail(active, tail, replacement)
     below = replacement_tail - _carried_tail_slots(claimed, len(replacement), replacement_tail)
     if proved is not None:
-        tail_ids = set(_tail_originals(covered_ids, below, proved[1])) if below > 0 else set()
+        first = len(replacement) - replacement_tail
+        carrying = set(claimed.values())
+        tail_ids = set(_tail_originals(active, covered_ids, [m for index, m in enumerate(replacement[first:], first) if index not in carrying], proved[1])) if below > 0 else set()
         originals = [row for row in active if row.id in tail_ids]
     else:
         bounded = [row for row in active if floor is None or row.id <= floor]

@@ -801,7 +801,11 @@ def _archive_named_rows(
     tail_below = tail_count - _carried_tail_slots(carried_unseen, len(compacted_messages), tail_count)
     rewind_ids = list(carried_ids)
     if tail_below > 0:
-        rewind_ids += _tail_originals(covered_active, tail_below, merged_away)
+        first = len(compacted_messages) - int(tail_count)
+        carrying = set(carried_unseen.values())
+        rewind_ids += _tail_originals(conn, covered_active, [
+            message for index, message in enumerate(compacted_messages[first:], first) if index not in carrying],
+            merged_away)
     # A weak claim (a rewritten carry naming the row) is archived as compacted history, never rewound out of display.
     rewind_ids += [row_id for row_id in unseen if row_id not in weak_claims]
     rewind_ids = list(dict.fromkeys(rewind_ids))

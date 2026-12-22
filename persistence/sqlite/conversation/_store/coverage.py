@@ -578,12 +578,47 @@ def _uncounted_merged_rows(tail: list[dict[str, Any]]) -> int:
         if isinstance(message, dict) and not isinstance(message.get("_row_id"), int))
 
 
-def _tail_originals(covered_active: list[int], tail_count: int, merged_away: set[int]) -> list[int]:
-    """Newest rows behind *tail_count* carried dicts; a dict that merged rows stands for each of them."""
-    width = int(tail_count)
-    while True:
-        window = covered_active[-width:]
-        need = int(tail_count) + sum(1 for row_id in window if row_id in merged_away)
-        if need <= width or width >= len(covered_active):
-            return window
-        width = need
+def _tail_originals(conn, covered_active: list[int], tail: list[dict[str, Any]], merged_away: set[int]) -> list[int]:
+    """The summarized rows the carried *tail* dicts are copies of, by each dict's own identity.
+
+    A dict names its row by ``_row_id`` (when that row still holds its payload) and the rows it lists in
+    ``_absorbed_row_ids``, else by its uid, else (a pre-uid dict) by the newest unnamed uid-less row
+    holding its payload. A dict that names no covered row (unpersisted, or its row changed after the load
+    and stays live) rewinds nothing: counting the newest covered rows instead would take an unrelated
+    summarized message out of recall. Only a repaired transcript keeps the count (rows merged or folded
+    into another held dict, or a tail dict standing for unnamed rows), widened by the merged rows, because
+    those rows carry no identity of their own.
+    """
+    from persistence.sqlite.conversation._store.rules import ABSORBED_ROW_IDS
+    from session_rules.turns import MERGED_DURABLE_ROWS, UNNAMED_DURABLE_ROWS
+
+    def _ids(message: dict[str, Any]) -> list[int]:
+        return [i for i in (message.get("_row_id"), *(message.get(ABSORBED_ROW_IDS) or ()))
+                if isinstance(i, int) and not isinstance(i, bool) and i > 0]
+
+    if merged_away or any(isinstance(m, dict) and not _ids(m) and (m.get(MERGED_DURABLE_ROWS) or m.get(UNNAMED_DURABLE_ROWS))
+                          for m in tail):
+        width = len(tail)
+        while True:
+            window = covered_active[-width:]
+            need = len(tail) + sum(1 for row_id in window if row_id in merged_away)
+            if need <= width or width >= len(covered_active):
+                return window
+            width = need
+    rows = {int(row["id"]): row for row in conn.execute(
+        f"SELECT * FROM messages WHERE id IN ({_placeholders(covered_active)})", covered_active)} if covered_active else {}
+    taken: list[int] = []
+    for message in reversed(tail):
+        if not isinstance(message, dict):
+            continue
+        if ids := _ids(message):
+            row_id = message.get("_row_id")
+            taken += [i for i in ids if i in rows and i not in taken
+                      and (i != row_id or _same_payload(rows[i], message))]
+            continue
+        uid = message_uid_or_none(message)
+        named = [i for i, row in rows.items() if i not in taken and (row[MESSAGE_UID] or None) == uid
+                 and _same_payload(row, message)]
+        if named and (uid is None or len(named) == 1):
+            taken.append(max(named))
+    return taken

@@ -150,6 +150,7 @@ def skills_watch(monkeypatch):
     for name in ("_skill_commands_by_key", "_skill_commands_sig_by_key", "_skill_command_gates_by_key",
                  "_unserved_scopes", "_scope_recency", "_watching_scopes", "_left_watch_scopes"):
         monkeypatch.setattr(sc, name, {}, raising=False)
+    monkeypatch.setattr(sc, "_unserved_forgotten", False, raising=False)
     for name in ("_change_sigs", "_change_checked_at", "_change_broadcast_at", "_change_backoff"):
         monkeypatch.setattr(server, name, {})
     monkeypatch.setattr(server, "_CHANGE_WATCHES", {"skills.changed": watcher["_CHANGE_WATCHES"]["skills.changed"]})
@@ -391,3 +392,62 @@ def test_a_menu_nobody_refetches_is_announced_once_across_watch_list_churn(gated
     monkeypatch.setattr(sc, "_MAX_CACHED_SCOPES", 1)  # the maps themselves are dropped: so is the record
     leave_and_return(1000.0)
     assert set(sc._left_watch_scopes) <= {key[1:] for key in sc._skill_commands_sig_by_key}
+
+
+@pytest.mark.parametrize("scopes", [32, 33, 65, 100])
+def test_scopes_that_keep_failing_do_not_announce_each_other_forever(
+    gated_home, monkeypatch, launched_elsewhere, tmp_path, scopes,
+):
+    """Every notice makes every client refetch, which reorders the bounded watch list (and past the cap evicts
+    failed scopes). That alone must not look like news; files that move, and a later failure, still do."""
+    import tools.skills_tool as st
+
+    homes = [tmp_path / f"p{i:03}" for i in range(scopes)]
+    for home in homes:
+        _install(home, "own")
+    real_catalog, broken, clock = st._skill_catalog, [True], [0.0]
+
+    def catalog(**kwargs):
+        if broken[0]:
+            raise OSError("catalog unreadable")
+        return real_catalog(**kwargs)
+
+    monkeypatch.setattr(st, "_skill_catalog", catalog)
+
+    def refetch(order):
+        found = []
+        for home in order:
+            with _in_home(home):
+                found.append("/own" in _fetch_menu(monkeypatch))
+        return found
+
+    def settle(passes=8):
+        """Poll; every notice is answered by every client, in the opposite order to last time."""
+        notices = []
+        for _ in range(passes):
+            clock[0] += 100.0
+            sent = launched_elsewhere(clock[0])
+            notices.append(len(sent))
+            if sent:
+                homes.reverse()
+                refetch(homes)
+        assert not any(notices[-3:]), notices
+        return sum(notices)
+
+    assert launched_elsewhere(0.0) == []
+    assert not any(refetch(homes))
+    assert 1 <= settle() <= 3
+
+    broken[0] = False
+    _install(homes[-1], "repair")  # the most recently used scope, so it is on the watch list
+    assert 1 <= settle() <= 3
+    assert all(refetch(homes))
+    settle()
+
+    # The same files fail again after a good answer: a new failure, not the one already announced.
+    if scopes <= 64:
+        import agent.skill_commands as sc
+        broken[0] = True
+        with _in_home(homes[-1]):
+            sc.reload_skills()
+        assert settle() >= 1

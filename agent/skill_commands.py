@@ -55,9 +55,14 @@ _skill_commands_sig_by_key: dict[tuple, Optional[tuple]] = {}
 _OfferGates = dict[str, tuple[dict[str, Any], bool]]
 _skill_command_gates_by_key: dict[tuple, _OfferGates] = {}
 # Scopes (same key) whose scan failed with no earlier map to serve: the client was handed an empty list.
-# Still watched, so it hears when the skills are readable; the next good scan removes the entry.
-_unserved_scopes: dict[tuple, None] = {}
-# ``{(home, project): (live signature, {platform: published signature})}`` as of the change watcher's last
+# Still watched, so it hears when the skills are readable; the next good scan removes the entry. The value is
+# ``(signature the failed scan took,)``, the same object for as long as the scope keeps failing on the same files.
+_unserved_scopes: dict[tuple, tuple[Optional[tuple]]] = {}
+# Set for good once the scope cap dropped an unserved entry already announced: from then on a failing scope
+# cannot be told from one whose client heard, so only files that moved since its failure are announced.
+# Otherwise every notice's refetches would evict and re-create entries, each new enough for another notice.
+_unserved_forgotten = False
+# ``{(home, project): (live files, {platform: published signature or unserved entry})}`` as of the change watcher's last
 # pass, and the same record for scopes that have since left its bounded watch list. A map nobody looks up
 # again stays stale; this is how a scope returning to the list is not announced for it a second time.
 _ScopeSighting = tuple[Any, dict[Optional[str], Optional[tuple]]]
@@ -561,7 +566,10 @@ def scan_skill_commands(*, reuse_parses: bool = False) -> dict[str, dict[str, An
             # No answer is not an empty answer: whatever was published stays, with its own signature and
             # verdicts, so the next lookup scans again.
             if key not in _skill_commands_by_key:
-                _publish_scope(_unserved_scopes, key)
+                failed = _unserved_scopes.get(key)
+                if failed is None or signature is None or failed[0] != signature:
+                    failed = (signature,)
+                _publish_scope(_unserved_scopes, key, failed)
             return _skill_commands_by_key.get(key, {})
         _unserved_scopes.pop(key, None)
         if profile_sig is not None and (new_profile_entries or cached_profile is None):
@@ -594,12 +602,17 @@ _scope_recency: dict[tuple, None] = {}
 def _publish_scope(table: Optional[dict], key: tuple, value: Any = None) -> None:
     """Mark ``key`` most recently used (storing ``value`` in ``table`` unless it is None); past the cap,
     the least recently used scope leaves every per-scope table together. Caller holds ``_publish_lock``."""
+    global _unserved_forgotten
     if table is not None:
         table[key] = value
     _scope_recency.pop(key, None)
     _scope_recency[key] = None
     while len(_scope_recency) > _MAX_CACHED_SCOPES:
         stale = next(iter(_scope_recency))
+        failed = _unserved_scopes.get(stale)
+        if failed is not None and any(sightings.get(stale[1:], (None, {}))[1].get(stale[0]) is failed
+                                      for sightings in (_watching_scopes, _left_watch_scopes)):
+            _unserved_forgotten = True
         for scoped in (_scope_recency, _skill_commands_by_key, _skill_commands_sig_by_key,
                        _skill_command_gates_by_key, _unserved_scopes, _last_interactive_skill_commands_by_key):
             scoped.pop(stale, None)
@@ -638,30 +651,37 @@ def published_scope_baseline_differs(home: str, project: Optional[str], live: An
     The change watcher only diffs scopes it already signed on its previous poll; a scope a client
     fetched (publishing its map) just before a skill landed is new to the watcher, so the published
     baseline is the only record of what that client saw. A scope whose scan failed differs as soon as it
-    is readable; otherwise False when no baseline exists or every baseline matches. Baselines published
-    under another messaging platform carry that platform's ``platform_disabled`` set, so only their tree
-    and OS components are compared. A map the watcher already saw beside this same *live* before the
-    scope left its list is skipped: clients were told then.
+    is readable (see ``_unserved_forgotten`` for the exception); otherwise False when no baseline exists or
+    every baseline matches. Whatever the watcher already saw beside these same files before the scope left
+    its list is skipped: clients were told then.
     """
-    ambient = _resolve_skill_commands_platform()
+    files = _row_files(live)
     with _publish_lock:
-        if live is not None and any(key[1:] == (home, project) for key in _unserved_scopes):
-            return True
+        seen_files, seen = _left_watch_scopes.get((home, project), (None, {}))
         baselines = [(platform, sig) for (platform, h, p), sig in _skill_commands_sig_by_key.items()
                      if h == home and p == project and sig is not None]
-        seen_live, seen = _left_watch_scopes.get((home, project), (None, {}))
-    for platform, sig in baselines:
-        # Identity: every scan publishes a new signature object, so a map served again since is compared.
-        if seen.get(platform) is sig and seen_live == live:
-            continue
-        if platform == ambient:
-            same = sig == live
-        else:
-            same = (isinstance(sig, tuple) and isinstance(live, tuple) and len(sig) == len(live) == 3
-                    and sig[0] == live[0] and sig[2] == live[2])
-        if not same:
-            return True
-    return False
+        unserved = [(platform, failed) for (platform, h, p), failed in _unserved_scopes.items()
+                    if h == home and p == project and files is not None]
+        forgotten = _unserved_forgotten
+    # Identity: every good scan publishes a new signature object, so a map served again since is compared.
+    told = seen if seen_files == files else {}
+    return (any(told.get(platform) is not failed and not (forgotten and _same_files(platform, failed[0], files))
+                for platform, failed in unserved)
+            or any(told.get(platform) is not sig and not _same_files(platform, sig, files) for platform, sig in baselines))
+
+
+def _row_files(live: Any) -> Any:
+    """A watcher row's signature without the mark :func:`published_scopes_signature` puts on an unserved scope."""
+    return live[1] if isinstance(live, tuple) and len(live) == 2 and live[0] == "unserved" else live
+
+
+def _same_files(platform: Optional[str], sig: Any, live: Any) -> bool:
+    """Whether *sig*, taken under *platform*, is the watcher's *live* one. Another messaging platform carries its
+    own ``platform_disabled`` set, so only the tree and OS components are compared there."""
+    if platform == _resolve_skill_commands_platform():
+        return sig == live
+    return (isinstance(sig, tuple) and isinstance(live, tuple) and len(sig) == len(live) == 3
+            and sig[0] == live[0] and sig[2] == live[2])
 
 
 def _note_watched_scopes(rows: list[tuple]) -> None:
@@ -669,9 +689,10 @@ def _note_watched_scopes(rows: list[tuple]) -> None:
     the list for as long as one of its maps is still published."""
     with _publish_lock:
         published: dict[tuple, dict[Optional[str], Optional[tuple]]] = {}
-        for (platform, home, project), sig in _skill_commands_sig_by_key.items():
+        for (platform, home, project), sig in (*_skill_commands_sig_by_key.items(), *_unserved_scopes.items()):
             published.setdefault((home, project), {})[platform] = sig
-        current = {(home, project): (live, published.get((home, project), {})) for home, project, live in rows if home}
+        current = {(home, project): (_row_files(live), published.get((home, project), {}))
+                   for home, project, live in rows if home}
         _left_watch_scopes.update((scope, seen) for scope, seen in _watching_scopes.items() if scope not in current)
         for scope in [scope for scope in _left_watch_scopes if scope not in published]:
             del _left_watch_scopes[scope]

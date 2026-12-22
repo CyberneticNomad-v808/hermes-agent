@@ -684,8 +684,8 @@ def _tail_originals(conn, covered_active: list[int], tail: list[dict[str, Any]],
 
     A dict names its row by ``_row_id`` (when that row still holds its payload, or the version its load-time
     snapshot names: a re-render such as gateway timestamps or a merged summary) and the rows it lists in
-    ``_absorbed_row_ids``, else by its uid (same rule). A dict naming no row at all (a plugin engine's bare copy, or a
-    pre-uid dict) then takes the newest covered row still holding its payload that no named dict took: covered
+    ``_absorbed_row_ids``, else by its uid (same rule), else (a pre-uid dict) by the one row its snapshot names.
+    A dict naming no row at all (a plugin engine's bare copy) then takes the newest covered row still holding its payload that no named dict took: covered
     rows are only what the compressor saw, so equal text there is this copy, never another surface's append.
     A dict that names no covered row (unpersisted, or its row changed after the load
     and stays live) rewinds nothing: counting the newest covered rows instead would take an unrelated
@@ -712,18 +712,22 @@ def _tail_originals(conn, covered_active: list[int], tail: list[dict[str, Any]],
     rows = {int(row["id"]): row for row in conn.execute(
         f"SELECT * FROM messages WHERE id IN ({_placeholders(covered_active)})", covered_active)} if covered_active else {}
     taken: list[int] = []
-    # Dicts that name a row (id or uid) take theirs first; a dict naming nothing (a plugin engine's bare copy)
-    # then takes the newest covered row still holding its payload, never one a named dict is the copy of.
+    # Dicts that name a row (id, uid or load snapshot) take theirs first; a dict naming nothing (a plugin engine's
+    # bare copy) then takes the newest covered row still holding its payload, never one a named dict is the copy of.
     held = [m for m in reversed(tail) if isinstance(m, dict)]
-    for message in sorted(held, key=lambda m: not (_ids(m) or message_uid_or_none(m))):
+    for message in sorted(held, key=lambda m: not (_ids(m) or message_uid_or_none(m) or m.get(DB_ROW_SNAPSHOT))):
         if ids := _ids(message):
             row_id = message.get("_row_id")
             taken += [i for i in ids if i in rows and i not in taken
                       and (i != row_id or _holds_version(rows[i], message))]
             continue
         uid = message_uid_or_none(message)
-        named = [i for i, row in rows.items() if i not in taken and (uid is None or row[MESSAGE_UID] == uid)
-                 and _holds_version(row, message)]
+        if uid is None and isinstance(message.get(DB_ROW_SNAPSHOT), str):
+            # A load snapshot names one version: another row with equal text is a different occurrence.
+            named = [i for i, row in rows.items() if i not in taken and _copy_of_current_row(row, message)]
+        else:
+            named = [i for i, row in rows.items() if i not in taken and (uid is None or row[MESSAGE_UID] == uid)
+                     and _holds_version(row, message)]
         if named and (uid is None or len(named) == 1):
             taken.append(max(named))
     return taken

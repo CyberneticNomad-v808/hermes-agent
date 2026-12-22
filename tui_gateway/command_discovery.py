@@ -4,7 +4,7 @@ Transport wrappers own authentication and profile binding before calling these
 builders. Keep the legacy catalog and completion semantics identical here.
 """
 import contextlib
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from importlib import import_module
 import logging
 from pathlib import Path
@@ -226,6 +226,7 @@ def _catalog_skills(cat: _Catalog, skills: dict[str, dict], module_loader) -> st
 
 
 _CATALOG_REVALIDATE_FLOOR_S = 2.0
+_CATALOG_RETRY_DELAY_S = 1.0  # one retry of a degraded build, per scope and watcher notice
 _MAX_CATALOG_SCOPES = 64
 _CATALOG_LOCK = threading.Lock()
 _CATALOG_CACHE: dict[tuple, "_CatalogCacheEntry"] = {}
@@ -246,6 +247,7 @@ class _CatalogCacheEntry:
     built_at: float
     degraded: bool = False
     build_seq: int = 0
+    retried_epoch: int | None = None  # the skills_epoch whose one retry is spent; a healthy build clears it
 
 
 @dataclass(frozen=True)
@@ -385,6 +387,8 @@ def _store_catalog_entry_locked(scope_key: tuple, entry: _CatalogCacheEntry) -> 
     current = _CATALOG_CACHE.get(scope_key)
     if current is not None and current.build_seq > entry.build_seq:
         return False  # a build that started later already published: never roll it back
+    if current is not None and entry.degraded:
+        entry = replace(entry, retried_epoch=current.retried_epoch)
     _CATALOG_CACHE.pop(scope_key, None)
     _CATALOG_CACHE[scope_key] = entry
     while len(_CATALOG_CACHE) > _MAX_CATALOG_SCOPES:
@@ -419,7 +423,10 @@ def _build_command_catalog(load_cfg, module_loader) -> tuple[dict, bool]:
         plugin_error = str(e) or type(e).__name__
         warning = warning or f"plugin command discovery unavailable: {e}"
     try:
-        collision_note = _catalog_skills(cat, skills, module_loader)  # always runs: skills must list even when a loader failed
+        from agent.skill_commands import watch_scan_failures
+        with watch_scan_failures() as failures:
+            collision_note = _catalog_skills(cat, skills, module_loader)  # always runs: skills must list even when a loader failed
+        loader_failed = loader_failed or bool(failures)  # the previous map was served: not a fresh answer
         warning = warning or collision_note
     except Exception as e:
         loader_failed = True
@@ -462,16 +469,27 @@ def _disk_skill_sig_moved(entry: _CatalogCacheEntry) -> bool:
         return True
 
 
-def _schedule_catalog_refresh(scope_key: tuple, stale_payload: dict, load_cfg, module_loader, on_refresh) -> None:
-    """Single-flight background rebuild for *scope_key* (caller must hold the active profile/cwd context)."""
+def _schedule_catalog_refresh(
+    scope_key: tuple, stale_payload: dict, load_cfg, module_loader, on_refresh, *, retry: bool = False,
+) -> None:
+    """Single-flight background rebuild for *scope_key* (caller must hold the active profile/cwd context).
+    ``retry``: rebuild a degraded entry once, after a pause; the watcher's notice is already spent, so
+    nothing else would. A retry that fails too is the last until the next notice or healthy build."""
     with _CATALOG_LOCK:
         if scope_key in _CATALOG_INFLIGHT:
             return
+        if retry:
+            entry = _CATALOG_CACHE.get(scope_key)
+            if entry is None or not entry.degraded or entry.retried_epoch == _skills_changed_epoch:
+                return
+            _CATALOG_CACHE[scope_key] = replace(entry, retried_epoch=_skills_changed_epoch)
         _CATALOG_INFLIGHT.add(scope_key)
         cache_gen = _catalog_cache_gen
     from agent.memory_provider import spawn_context_thread
 
     def _refresh() -> None:
+        if retry:
+            time.sleep(_CATALOG_RETRY_DELAY_S)
         notify = False
         baseline = stale_payload  # the palette clients hold once this flight retires
         with _CATALOG_LOCK:
@@ -494,9 +512,8 @@ def _schedule_catalog_refresh(scope_key: tuple, stale_payload: dict, load_cfg, m
                 # A watcher event during the flight may have been answered from this older scan
                 # (the refetch joined it): rescan once more so that change still reaches clients.
                 follow_up = cache_gen == _catalog_cache_gen and flight_epoch != _skills_changed_epoch
-        if follow_up:
-            with contextlib.suppress(Exception):
-                _schedule_catalog_refresh(scope_key, baseline, load_cfg, module_loader, on_refresh)
+        with contextlib.suppress(Exception):  # the retry call is a no-op after a healthy build
+            _schedule_catalog_refresh(scope_key, baseline, load_cfg, module_loader, on_refresh, retry=not follow_up)
         if notify and on_refresh is not None:
             try:
                 on_refresh()
@@ -555,6 +572,9 @@ def command_catalog(load_cfg=None, module_loader=import_module, scope=None, on_r
         if state.scope_key is not None:
             _store_catalog_entry(state.scope_key, _make_catalog_entry(
                 payload, state, _catalog_scope_state(load_cfg, module_loader), build_seq, degraded=loader_failed))
+            if loader_failed and on_refresh is not None:
+                with contextlib.suppress(Exception):  # the answer is built: a retry that cannot start must not lose it
+                    _schedule_catalog_refresh(state.scope_key, payload, load_cfg, module_loader, on_refresh, retry=True)
         return _copy_catalog(payload)
 
 

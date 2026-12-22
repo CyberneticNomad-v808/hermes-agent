@@ -1,11 +1,13 @@
 """Shared slash command helpers for skills (CLI and gateway both invoke /skill-name)."""
 
+import contextlib
 import json
 import logging
 import os
 import re
 import threading
 from collections import OrderedDict
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, Dict, Mapping, Optional
 
@@ -539,6 +541,7 @@ def scan_skill_commands(*, reuse_parses: bool = False) -> dict[str, dict[str, An
         scan_ok = True
     except Exception:
         logger.debug("Skill command scan failed", exc_info=True)
+        _note_scan_failure("scan")
     # Publish the scanned map atomically: a reader must see a consistent
     # (key, map) pair. Only the publish/lookup pair is locked; the scan above
     # (file I/O, deferred imports) stays outside it (#14536, #74574).
@@ -735,6 +738,8 @@ def get_skill_commands() -> dict[str, dict[str, Any]]:
         # A skill installed or removed from another terminal moves the dir signature: rescan, so the
         # long-lived gateway's palette and dispatch see it without /reload skills (CFG-8).
         current = _skill_dirs_signature()
+        if current is None:
+            _note_scan_failure("signature")
         if current is None or scanned_at is None:
             return cached
         if current == scanned_at:
@@ -755,6 +760,26 @@ def get_skill_commands() -> dict[str, dict[str, Any]]:
 _PluginParses = dict[str, tuple[Path, dict[str, Any]]]
 _plugin_skill_commands_by_home: dict[str, tuple[tuple, dict[str, dict[str, Any]], _OfferGates, _PluginParses]] = {}
 _reload_generation = 0
+# The failures of the lookups made under :func:`watch_scan_failures`, in that caller's context only.
+_scan_failures: ContextVar[Optional[list[str]]] = ContextVar("skill_scan_failures", default=None)
+
+
+@contextlib.contextmanager
+def watch_scan_failures():
+    """Yields a list that is non-empty once a lookup inside answered from the previously published map
+    because the disk could not be read: that answer is served, but it is not a fresh one."""
+    failures: list[str] = []
+    token = _scan_failures.set(failures)
+    try:
+        yield failures
+    finally:
+        _scan_failures.reset(token)
+
+
+def _note_scan_failure(reason: str) -> None:
+    failures = _scan_failures.get()
+    if failures is not None:
+        failures.append(reason)
 
 
 def skill_commands_reload_generation() -> int:

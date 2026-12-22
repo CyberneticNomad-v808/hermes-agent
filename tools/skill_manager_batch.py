@@ -7,8 +7,10 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from hermes_cli.skill_catalog import provenance
 from hermes_constants import mkdir_under_hermes_home
+from hermes_dir_acl import make_user_dir
 from tools.skill_usage import skill_file_lock
 
+import errno
 import hashlib
 import json
 import logging
@@ -194,13 +196,19 @@ def _remove_created(post_dir, versions):
     for target, expected in versions.items():
         if not target.is_relative_to(post_dir) or expected is None:
             continue
-        actual = _file_version(target)
-        if actual is None:
-            continue
-        if actual != expected:
+        if expected is _UNVERIFIED:
             changed = True
             continue
-        target.unlink()
+        try:
+            actual = _file_version(target, expected)
+            if actual is not None and actual != expected:
+                changed = True
+                continue
+            if actual is not None:
+                target.unlink()
+        except OSError:
+            changed = True
+            continue  # Still undo the other files whose ownership we can establish.
         for parent in target.parents:
             if parent == post_dir or not parent.is_relative_to(post_dir):
                 break
@@ -262,20 +270,25 @@ def _provider_changed(before, directory):
     return data != before[0] or (before[1] is not None and inode != before[1])
 
 
-def _file_version(path):
+_UNVERIFIED = object()
+
+
+def _file_version(path, expected=None):
     try:
         s = path.lstat()
     except FileNotFoundError:
         return None
-    # Permission and timestamp changes are not new authorship; byte or inode changes are.
+    identity = (s.st_dev, s.st_ino, stat.S_IFMT(s.st_mode), s.st_size)
+    if expected is not None and identity != expected[:4]:
+        return identity  # Already different; do not open another writer's replacement.
+    digest = hashlib.sha256()
     if stat.S_ISLNK(s.st_mode):
-        content = os.readlink(path).encode()
+        digest.update(os.fsencode(os.readlink(path)))
     elif stat.S_ISREG(s.st_mode):
-        content = path.read_bytes()
-    else:
-        content = None
-    digest = None if content is None else hashlib.sha256(content).digest()
-    return s.st_dev, s.st_ino, stat.S_IFMT(s.st_mode), digest
+        with path.open("rb") as source:
+            for chunk in iter(lambda: source.read(65536), b""):
+                digest.update(chunk)
+    return (*identity, digest.digest())
 
 
 @dataclass
@@ -286,14 +299,24 @@ class _BatchWrites:
     parents: list = field(default_factory=list)
 
 
-def _note_new_parents(skill_dir: Path, root: Path):
-    """Remember category folders a batch create is about to make."""
-    if (writes := _batch_writes.get()) is None:
-        return
-    for parent in skill_dir.parents:
-        if parent == root or not parent.is_relative_to(root) or parent.exists():
-            break
-        writes.parents.append(parent)
+def _make_skill_dir(skill_dir: Path, category):
+    # Serialize the gap between category creation and use with rollback cleanup.
+    with skill_file_lock(provenance.lock_path()):
+        parent = skill_dir.parent
+        writes = _batch_writes.get()
+        if category and writes is not None:
+            mkdir_under_hermes_home(parent.parent)
+            try:
+                make_user_dir(parent)
+            except FileExistsError:
+                if not parent.is_dir():
+                    raise
+            else:
+                info = parent.lstat()
+                writes.parents.append((parent, info.st_dev, info.st_ino))
+        else:
+            mkdir_under_hermes_home(parent)
+        skill_dir.mkdir(exist_ok=False)
 
 
 _batch_writes: ContextVar[_BatchWrites | None] = ContextVar("skill_batch_writes", default=None)
@@ -329,6 +352,8 @@ def _batch_mutation(directory: Path, target: Path, action: str, label: str):
         # A fallback copy can fail after modifying bytes. Keep the observed
         # version even on exceptional exit, before releasing the lock.
         writes.events.append((directory, action, label))
+        if directory in writes.created:
+            writes.versions[target] = _UNVERIFIED
         completed = False
         try:
             yield directory in writes.created
@@ -336,6 +361,10 @@ def _batch_mutation(directory: Path, target: Path, action: str, label: str):
         finally:
             try:
                 after = _file_version(target)
+            except OSError as exc:
+                if exc.errno == errno.ENAMETOOLONG and before is None and not completed:
+                    writes.versions.pop(target, None)  # This component could not be created.
+                raise
             except KeyboardInterrupt:
                 if directory in writes.created:
                     writes.versions[target] = _file_version(target)
@@ -364,9 +393,13 @@ def _rollback_writes(snapshots, writes, claims):
             continue
         applied.append({"name": owner, "action": action, "file_path": None if label == "SKILL.md" else label})
     note, failed = _rollback(snapshots, applied, claims, writes)
-    for parent in writes.parents:
-        with suppress(OSError):
-            parent.rmdir()  # Only an empty category created by this batch.
+    if writes.parents:
+        with skill_file_lock(provenance.lock_path()):
+            for parent, dev, ino in writes.parents:
+                with suppress(OSError):
+                    current = parent.lstat()
+                    if (current.st_dev, current.st_ino) == (dev, ino):
+                        parent.rmdir()
     if skipped:
         return "; ".join(skipped + ([note] if failed else [])), True
     return note, failed
@@ -395,7 +428,7 @@ def _rollback(snapshots, results, claims, writes):
                         continue  # A blocked scan already removed the adopted directory.
                     restored = not _provider_changed(writes.created[physical], directory)
                     if restored and _remove_created(physical, writes.versions):
-                        notes.append(f"ROLLBACK INCOMPLETE for '{nm}': kept independently changed files")
+                        notes.append(f"ROLLBACK INCOMPLETE for '{nm}': kept changed or unverifiable files")
             else:
                 restored = False
             if not restored:

@@ -237,6 +237,21 @@ class TestSkillManageBatch(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(self.home, "skills", "blocked")))
         self.assertFalse(os.path.exists(os.path.join(self.home, "skills", "second")))
 
+    def test_unverified_write_prevents_full_rollback_claim(self):
+        from tools import skill_manager_batch as batch
+
+        version = batch._file_version
+
+        def unreadable(path, *args):
+            if path.name == "SKILL.md" and path.exists():
+                raise PermissionError("unreadable")
+            return version(path, *args)
+
+        with patch.object(batch, "_file_version", unreadable):
+            result = self._call("fresh", [{"action": "create", "content": SK.format(n="fresh")}])
+        self.assertIn("ROLLBACK INCOMPLETE", result["error"])
+        self.assertNotIn("all touched skills rolled back", result["error"])
+
     def test_metadata_change_does_not_keep_rejected_skill_live(self):
         path = os.path.join(self.home, "skills", "fresh", "SKILL.md")
 

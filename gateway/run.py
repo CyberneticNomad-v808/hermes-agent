@@ -1117,12 +1117,7 @@ def _build_replay_entry(
     ``preserve_timestamp``: only user rows need it (stale-dangerous-confirmation stripper). Falsy fields are
     dropped EXCEPT ``reasoning_content``: DeepSeek/Kimi treat "" as a sentinel; dropping it can 400.
 
-    Empty values: most fields are dropped when falsy (matching the original PR #2974 behaviour) since an
-    empty list/string for those carries no information. The exception is ``reasoning_content``:
-    DeepSeek/Kimi thinking-mode replay treats an empty string as a meaningful sentinel that
-    ``_copy_reasoning_content_for_api`` upgrades to a single space. Dropping it here would make the gateway
-    send no ``reasoning_content`` at all on the next turn, which can cause HTTP 400 from strict thinking
-    providers.
+    ``_copy_reasoning_content_for_api`` upgrades that sentinel to a space for strict providers.
     """
     entry: dict[str, Any] = {"role": role, "content": content}
     # api_content sidecar keeps the request prefix byte-stable — ONLY if this pipeline did not rewrite

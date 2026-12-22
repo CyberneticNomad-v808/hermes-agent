@@ -4744,12 +4744,9 @@ Write only the summary body. Do not include any preamble or prefix."""
     ) -> None:
         """Fold the summary into a carried tail row (in place) when no standalone role alternates."""
         old_content = msg.get("content", "")
-        # The stored row's payload this copy was taken from: compaction names the row it rewinds by that
-        # payload, never by finding the row's text inside the merged one (an in-place edit can shorten it).
         msg[PRE_MERGE_CONTENT] = copy.deepcopy(old_content)
         if force_user_leading and summary_role == "user":
-            # Anthropic/Bedrock: summary must lead the first visible message; the real request
-            # follows the end marker.
+            # The summary leads; the real request follows the end marker.
             prefix, suffix = summary + "\n\n" + _SUMMARY_END_MARKER + "\n\n", ""
             msg["content"] = _append_text_to_content(old_content, prefix, prepend=True)
         else:
@@ -4759,7 +4756,6 @@ Write only the summary body. Do not include any preamble or prefix."""
             msg["content"] = _append_text_to_content(
                 _append_text_to_content(old_content, suffix, prepend=False), prefix, prepend=True,
             )
-        # Frontends use this to detect a summary-prefixed message.
         msg[COMPRESSED_SUMMARY_METADATA_KEY], msg[COMPRESSED_SUMMARY_HAS_USER_TURN_KEY] = True, bool(self._summary_has_user_turn)
         # The converters replay native sidecars instead of content: carry the added text into them.
         carry_summary_into_replay_sidecars(msg, prefix=prefix, suffix=suffix)

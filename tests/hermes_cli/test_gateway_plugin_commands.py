@@ -6,7 +6,7 @@ from the gateway's ``commands.catalog``: no plugin code is imported or executed 
 """
 import queue
 from types import SimpleNamespace
-from unittest.mock import ANY
+from unittest.mock import ANY, MagicMock
 
 import pytest
 
@@ -386,31 +386,52 @@ def test_an_explicit_skill_request_asks_the_gateway_while_typing_waits(monkeypat
     assert _catalog_reads(conn) == before + 1  # one read answers the list, its notice and later typing
 
 
-@pytest.mark.parametrize("failure_lands", ["before_the_switch", "after_the_switch"])
-def test_returning_to_a_session_whose_skill_read_failed_asks_again(monkeypatch, failure_lands):
-    """A's failed read must not silence A after B was read, even if it was still in flight at the switch."""
+@pytest.mark.parametrize("b_cached", [True, False])
+@pytest.mark.parametrize("failure_lands", ["before_leaving", "while_away", "after_returning"])
+def test_resuming_a_session_whose_skill_read_failed_asks_again(monkeypatch, failure_lands, b_cached):
+    """A failed read holds typing back only for the visit that asked: after ``/resume b`` and ``/resume a``
+    typing in ``a`` asks again, whenever the failure arrived and whether or not ``b`` needed a read."""
     _clock(monkeypatch)
+    monkeypatch.setattr("hermes_cli.main._resolve_session_by_name_or_id", lambda target: target)
     conn = _Conn({})
     c = _cli(monkeypatch, conn)
+    c.agent, c._explicit_model_override, c.resume_display = None, True, "minimal"
+    c._session_db = MagicMock(**{
+        "get_session.side_effect": lambda session: {"id": session}, "is_kanban_owned_session.return_value": False,
+        "resolve_resume_session_id.side_effect": lambda session: session, "get_resume_conversations.return_value": ([], [])})
+    listed = {"a": ["/aye", "/ayers"], "b": ["/bee", "/beetle"]}
     ghost = _typing(c)
 
-    def visit_b():
-        c.session_id, conn.catalog_error, conn.extra = "b", None, {"skills": ["/bee", "/beetle"]}
+    def resume(session):
+        c._handle_resume_command(f"/resume {session}")
+        assert c.session_id == session
+        conn.catalog_error, conn.extra = None, {"skills": listed[session]}
+    if b_cached:
+        resume("b")
         assert ghost("/bee /beet") == "le"
-    conn.catalog_error = GatewayClientError("busy")
-    if failure_lands == "before_the_switch":
-        ghost("/aye /ay")
-        visit_b()
-    else:
-        answer = conn.call_tagged
+    resume("a")
 
-        def late_failure(method, **params):
-            conn.call_tagged = answer
+    def visit_b():
+        resume("b")
+        before = _catalog_reads(conn)
+        assert ghost("/bee /beet") == "le"
+        assert _catalog_reads(conn) == before + (not b_cached)
+    answer = conn.call_tagged
+
+    def failing(method, **params):
+        conn.call_tagged = answer
+        conn.calls.append((method, params))
+        if failure_lands != "before_leaving":
             visit_b()
-            raise GatewayClientError("busy")
-        conn.call_tagged = late_failure
-        ghost("/aye /ay")
-    c.session_id, conn.extra = "local-s", {"skills": ["/aye", "/ayers"]}
+        if failure_lands == "after_returning":
+            resume("a")
+        raise GatewayClientError("busy")
+    conn.call_tagged = failing
+    ghost("/aye /ay")
+    if failure_lands == "before_leaving":
+        visit_b()
+    if failure_lands != "after_returning":
+        resume("a")
     before = _catalog_reads(conn)
     assert ghost("/aye /ay") == "ers"
     assert _catalog_reads(conn) == before + 1

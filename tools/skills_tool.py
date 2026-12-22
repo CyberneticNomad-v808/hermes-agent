@@ -405,13 +405,17 @@ def _row_visible(frontmatter: dict[str, Any]) -> Optional[bool]:
         return None
 
 
-def _skill_catalog(*, skip_disabled: bool = False, include_hidden: bool = False) -> list[dict[str, Any]]:
+def _skill_catalog(
+    *, skip_disabled: bool = False, include_hidden: bool = False, strict: bool = False,
+) -> list[dict[str, Any]]:
     """Every scanned skill resolved by ``agent.skill_utils.resolve_skill_catalog`` (status /
     load_name / tier / path), visible ones only unless *include_hidden*; cached per session.
     Resolution runs over ALL files first — skill_view ignores platform/disabled gates when
-    collecting candidates, so it asks for hidden rows too."""
+    collecting candidates, so it asks for hidden rows too. A scan the host could not finish (out of file
+    descriptors...) lists what it read and is never cached; *strict* raises at the first such error."""
     from agent.skill_utils import (
-        TIER_PROJECT, is_disabled_entry, iter_project_skill_files, iter_skill_index_files, resolve_skill_catalog)
+        TIER_PROJECT, host_read_failure, is_disabled_entry, iter_project_skill_files, iter_skill_index_files,
+        resolve_skill_catalog)
     cache_key = ("with_disabled" if skip_disabled else "filtered", include_hidden)
     disabled = set() if skip_disabled else _get_disabled_skill_names()
     roots, _ = skill_search_dirs()
@@ -430,6 +434,14 @@ def _skill_catalog(*, skip_disabled: bool = False, include_hidden: bool = False)
     )
     category_roots = _category_search_dirs()
     scanned = []
+    torn: list[Exception] = []
+
+    def note(exc: Exception) -> None:
+        if host_read_failure(exc):
+            if strict:
+                raise exc
+            torn.append(exc)
+
     for idx, (tier, scan_dir) in enumerate(roots):  # project dirs go through the quarantine chokepoint
         root_sig = root_sigs[idx] if (root_sigs is not None and tier != TIER_PROJECT) else None
         root_key = ("_root", tier, str(scan_dir)) if root_sig is not None else None
@@ -438,8 +450,8 @@ def _skill_catalog(*, skip_disabled: bool = False, include_hidden: bool = False)
             rows = cached_root[2]
         else:
             rows = []
-            _iter = iter_project_skill_files if tier == TIER_PROJECT else lambda d: iter_skill_index_files(d, "SKILL.md")
-            for skill_md in _iter(scan_dir):
+            _iter = iter_project_skill_files if tier == TIER_PROJECT else lambda d, **kw: iter_skill_index_files(d, "SKILL.md", **kw)
+            for skill_md in _iter(scan_dir, onerror=note):
                 if any(part in _EXCLUDED_SKILL_DIRS for part in skill_md.parts):
                     continue
                 try:
@@ -455,8 +467,9 @@ def _skill_catalog(*, skip_disabled: bool = False, include_hidden: bool = False)
                 except (UnicodeDecodeError, PermissionError) as e:
                     logger.debug("Failed to read skill file %s: %s", skill_md, e)
                 except Exception as e:
+                    note(e)
                     logger.debug("Skipping skill at %s: failed to parse: %s", skill_md, e, exc_info=True)
-            if root_key is not None:
+            if root_key is not None and not torn:
                 _SKILLS_CACHE.pop(root_key, None)
                 _SKILLS_CACHE[root_key] = (root_sig, now, rows)
                 root_keys = [k for k in list(_SKILLS_CACHE) if isinstance(k, tuple) and k and k[0] == "_root"]
@@ -473,8 +486,8 @@ def _skill_catalog(*, skip_disabled: bool = False, include_hidden: bool = False)
               if s.pop("visible") and not is_disabled_entry(s, disabled)]
     # Keyed by the signature computed BEFORE the scan: a write racing the scan changes the
     # signature, so the next call re-scans instead of serving a torn result. A row hidden because its
-    # gate could not be read is no verdict to keep: the next call asks again.
-    if not gate_unread:
+    # gate could not be read, or a torn scan, is no verdict to keep: the next call asks again.
+    if not gate_unread and not torn:
         _SKILLS_CACHE[cache_key] = (signature, now, skills)
     return [dict(s) for s in skills]
 

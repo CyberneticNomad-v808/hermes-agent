@@ -7,6 +7,7 @@ import contextlib
 from dataclasses import dataclass, replace
 from importlib import import_module
 import logging
+import os
 from pathlib import Path
 import threading
 import time
@@ -232,6 +233,10 @@ _CATALOG_LOCK = threading.Lock()
 _CATALOG_CACHE: dict[tuple, "_CatalogCacheEntry"] = {}
 _CATALOG_INFLIGHT: set[tuple] = set()
 _skills_changed_epoch = 0
+# (home, project) scopes whose client was answered from a failed skill scan. No file need move when the scan
+# works again, so the change watcher retries them (:func:`settled_skill_scans`).
+_OWED_SCOPES: dict[tuple, None] = {}
+_settled_scans = 0
 _catalog_cache_gen = 0
 _catalog_build_seq = 0  # orders every build (sync or background) so an older one never overwrites a newer
 
@@ -275,11 +280,55 @@ def note_skills_changed() -> None:
         _skills_changed_epoch += 1
 
 
+def _owe_skills_notice() -> None:
+    """The bound scope's client is getting an answer from a failed skill scan."""
+    from agent.skill_commands import _resolve_skill_commands_home, _resolve_skill_commands_project
+    scope = (_resolve_skill_commands_home(), _resolve_skill_commands_project())
+    with _CATALOG_LOCK:
+        _OWED_SCOPES.pop(scope, None)
+        _OWED_SCOPES[scope] = None
+        while len(_OWED_SCOPES) > _MAX_CATALOG_SCOPES:
+            _OWED_SCOPES.pop(next(iter(_OWED_SCOPES)))
+
+
+def settled_skill_scans(*, rescan: bool) -> int:
+    """Change-watcher tick: scan again each scope owed a notice (free when none is). The count moves once per
+    tick in which any became readable, however many did; one that still fails stays owed and says nothing.
+    The refetch a notice causes reuses this scan (``_SKILLS_CACHE``)."""
+    global _settled_scans
+    with _CATALOG_LOCK:
+        owed = list(_OWED_SCOPES)
+        if not owed or not rescan:
+            return _settled_scans
+    from agent.runtime_cwd import reset_session_cwd, set_session_cwd
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+    from tools import skills_tool
+    settled = []
+    with skills_tool.root_signature_memo():  # one walk per skills root, however many scopes share it
+        for home, project in owed:
+            home_token = set_hermes_home_override(home)
+            cwd_token = set_session_cwd(project or os.path.sep)
+            try:
+                skills_tool._skill_catalog(include_hidden=True, strict=True)
+                settled.append((home, project))
+            except Exception:  # health: allow BLE001 -- still unreadable: asked again on the next tick
+                logger.debug("skill scan still failing", exc_info=True)
+            finally:
+                reset_session_cwd(cwd_token)
+                reset_hermes_home_override(home_token)
+    with _CATALOG_LOCK:
+        for scope in settled:
+            _OWED_SCOPES.pop(scope, None)
+        _settled_scans += bool(settled)
+        return _settled_scans
+
+
 def clear_command_catalog_cache() -> None:
     """Drop cached command catalogs (test isolation)."""
     global _catalog_cache_gen
     with _CATALOG_LOCK:
         _CATALOG_CACHE.clear()
+        _OWED_SCOPES.clear()
         _catalog_cache_gen += 1
 
 
@@ -418,6 +467,7 @@ def _build_command_catalog(load_cfg, module_loader) -> tuple[dict, bool, tuple[s
     failed: list[str] = []
     stale_skills = False
     skills: dict[str, dict] = {}
+    failures: list[str] = []
     # Each loader is a degrade boundary: user config, third-party plugin registration and skill
     # files can raise anything, and one failing source must never blank the whole palette.
     try:
@@ -443,6 +493,8 @@ def _build_command_catalog(load_cfg, module_loader) -> tuple[dict, bool, tuple[s
         failed.append("skills")
         logger.debug("skill discovery failed", exc_info=True)
         warning = f"skill discovery unavailable: {e}"
+    if failures:
+        _owe_skills_notice()
     payload = {
         "pairs": cat.pairs, "sub": {k: v[:] for k, v in module_loader("hermes_cli.commands").SUBCOMMANDS.items()},
         "canon": cat.canon,

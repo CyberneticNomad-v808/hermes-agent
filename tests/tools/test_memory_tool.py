@@ -742,8 +742,54 @@ class TestExternalDriftGuard:
 
         path.write_bytes(drifted)
         refused = [store.replace("memory", "User likes", "Short.")["drift_backup"] for _ in range(2)]
-        assert store.remove("memory", "User likes")["drift_backup"] == refused[0] == refused[1]
+        assert refused[0] == refused[1]
         assert Path(refused[0]).read_bytes() == drifted
+        assert Path(store.remove("memory", "User likes")["drift_backup"]).read_bytes() == drifted
+
+    def test_oversized_delete_never_relies_on_a_leftover_unflushed_copy(self, store, monkeypatch):
+        """A copy whose flush AND cleanup both failed stays on disk with the right bytes. The retry
+        must flush a copy of its own before it deletes, and still refuses when it cannot."""
+        store.add("memory", "User likes brevity.")
+        path = self._plant_drift(store)
+        drifted = path.read_bytes()
+
+        def refuse(*args, **kwargs):
+            raise OSError(5, "I/O error")
+        with monkeypatch.context() as m:
+            m.setattr("tools.memory_tool_store.os.fsync", refuse)
+            m.setattr(Path, "unlink", refuse)
+            assert store.remove("memory", "User likes")["success"] is False
+            leftover = list(path.parent.glob("MEMORY.md.bak.*"))
+            assert [p.read_bytes() for p in leftover] == [drifted]
+            assert store.remove("memory", "User likes")["success"] is False
+        assert path.read_bytes() == drifted
+        leftover = [str(p) for p in path.parent.glob("MEMORY.md.bak.*")]
+
+        result = store.remove("memory", "User likes")
+        assert result["success"] is True and result["drift_backup"] not in leftover
+        assert Path(result["drift_backup"]).read_bytes() == drifted
+
+    @pytest.mark.parametrize("with_add", [False, True])
+    def test_outside_write_after_the_snapshot_refuses_the_delete(self, store, monkeypatch, with_add):
+        """The file is compared with its snapshot once the replacement is staged, so text another
+        program saved after the snapshot is kept, and the refusal leaves no staged file behind."""
+        import utils.files
+        store.add("memory", "User likes brevity.")
+        path = self._plant_drift(store)
+        drifted = path.read_bytes()
+        entry = MemoryStore._read_file(path)[-1]
+        ops = [{"action": "remove", "old_text": entry}] + [{"action": "add", "content": "New fact."}] * with_add
+        stage = utils.files.mkstemp_beside
+
+        def stage_then_outside_append(*args, **kwargs):
+            path.write_bytes(drifted + b" outside")
+            return stage(*args, **kwargs)
+        with monkeypatch.context() as m:
+            m.setattr(utils.files, "mkstemp_beside", stage_then_outside_append)
+            result = store.apply_batch("memory", ops)
+        assert result["success"] is False and "changed" in result["error"]
+        assert path.read_bytes() == drifted + b" outside"
+        assert store._entries_for("memory") == [entry] and not list(path.parent.glob(".mem_*"))
 
     def test_approved_remove_and_add_replaces_only_the_reviewed_oversized_entry(self, store, monkeypatch):
         """One reviewed batch may drop an oversized entry and add text. It is refused once that

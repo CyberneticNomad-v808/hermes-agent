@@ -13,7 +13,7 @@ from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from utils import atomic_write_text
+from utils import atomic_write_text, fsync_directory
 from approval.threat_patterns import first_threat_message as _first_threat_message
 
 logger = logging.getLogger("tools.memory_tool")
@@ -83,6 +83,17 @@ def _drift_error(path: Path, bak_path: Optional[str]) -> dict[str, Any]:
         "Open the .bak file, integrate the missing entries into the memory tool with one add op per entry via "
         f"memory(target='{_store_target(path.name)}', operations=[{{action: 'add', content: ...}}]), then remove or "
         "rewrite the original file to a clean state."))
+
+
+class _ChangedOnDisk(Exception):
+    """The memory file no longer matches the snapshot taken for this write."""
+
+
+def _changed_on_disk_error(path: Path, bak_path: str) -> dict[str, Any]:
+    return _error(
+        f"Refusing to write {path.name}: another program changed the file while this edit was being saved, "
+        f"and that change is not in the snapshot. This edit was not applied. Re-read memory, then retry.",
+        "drift", drift_backup=bak_path)
 
 
 def _read_failed_error(path: Path) -> dict[str, Any]:
@@ -416,7 +427,7 @@ class MemoryStore:
                 else:
                     blocked = not set(result[0]) <= set(before)
                 if blocked:
-                    return _drift_error(path, None if preview else self._drift_backup(target, raw))
+                    return _drift_error(path, None if preview else self._drift_backup(target, raw, reuse=True))
             if isinstance(result, dict):
                 return result
             if preview:
@@ -425,6 +436,7 @@ class MemoryStore:
             # An oversized entry is either free text appended without a delimiter or an entry written before the limit was lowered. Pruning is the way
             # back under a lowered limit, so a write that only deletes entries proceeds; one that
             # drops an oversized entry keeps the snapshot first, as it may hold appended text.
+            bak = None
             if oversized:
                 if any(len(e) > limit for e in before if e not in result[0]):
                     bak = self._drift_backup(target, raw)
@@ -434,7 +446,11 @@ class MemoryStore:
             from hermes_constants import mkdir_under_hermes_home
 
             mkdir_under_hermes_home(path.parent)
-            self._write_file(path, result[0])
+            try:
+                # Only a write that drops an oversized entry has a snapshot to compare against.
+                self._write_file(path, result[0], **({"snapshot": Path(bak)} if bak else {}))
+            except _ChangedOnDisk:
+                return _changed_on_disk_error(path, str(bak))
             self._set_entries(target, result[0])
             _LAST_COMMITTED_SCOPE_VERSION.set(_entries_version(result[0]))
             return self._success_response(target, result[1], **extra_fields)
@@ -764,12 +780,22 @@ class MemoryStore:
         return MemoryStore._parse_entries(MemoryStore._read_raw_checked(path)[0])
 
     @staticmethod
-    def _write_file(path: Path, entries: list[str]):
+    def _write_file(path: Path, entries: list[str], snapshot: Optional[Path] = None):
         """Atomic temp-file + rename: readers never see a truncated file. Callers
         hold ``_file_lock`` (via ``_mutate``): a bare write from an earlier snapshot
-        drops concurrent entries (#119668)."""
+        drops concurrent entries (#119668). With *snapshot*, *path* must still hold exactly its
+        bytes when the staged file is ready, else ``_ChangedOnDisk``. Outside programs take no
+        lock, so this narrows the window for losing their write but cannot close it."""
+        def unchanged():
+            try:
+                if snapshot is None or path.read_bytes() == snapshot.read_bytes():
+                    return
+            except OSError:
+                pass
+            raise _ChangedOnDisk
         try:
-            atomic_write_text(path, ENTRY_DELIMITER.join(entries), tmp_prefix=".mem_")
+            atomic_write_text(path, ENTRY_DELIMITER.join(entries), tmp_prefix=".mem_",
+                              before_replace=unchanged)
         except OSError as e:
             raise RuntimeError(f"Failed to write memory file {path}: {e}")
 
@@ -782,11 +808,12 @@ class MemoryStore:
         hand-formatted file for good (#107270)."""
         return max(map(len, self._parse_entries(raw)), default=0) > self._char_limit(target)
 
-    def _drift_backup(self, target: str, raw: str) -> str:
+    def _drift_backup(self, target: str, raw: str, *, reuse: bool = False) -> str:
         """``.bak.<ts>[.<n>]`` snapshot of *raw* before a drift refusal or a delete that drops an
         oversized entry. Created exclusively: two snapshots in the same second never overwrite
         each other, since a later delete's snapshot no longer holds what an earlier one removed.
-        A retry over unchanged text reuses the snapshot that already holds it."""
+        *reuse* (refusals only) returns a snapshot that already holds the same bytes. A delete must
+        not: that copy may be left from a failed flush, and a later fsync of it can falsely succeed."""
         path = self._path_for(target)
         stem = path.suffix + f".bak.{int(time.time())}"
         failed = str(path.with_suffix(stem)) + _BACKUP_FAILED
@@ -796,7 +823,7 @@ class MemoryStore:
                 return failed  # an outside writer changed the file after it was read
         except (OSError, UnicodeDecodeError):
             return failed
-        for old in path.parent.glob(f"{path.name}.bak.*"):
+        for old in path.parent.glob(f"{path.name}.bak.*") if reuse else ():
             with suppress(OSError):
                 if not old.is_symlink() and old.read_bytes() == data:
                     return str(old)
@@ -808,10 +835,11 @@ class MemoryStore:
                     fh.write(data)
                     fh.flush()
                     os.fsync(fh.fileno())  # on disk before the caller drops the text
+                fsync_directory(path.parent)  # best effort: the new name, too
                 return str(bak_path)
             except FileExistsError:
                 n += 1
             except OSError:
                 with suppress(OSError):
-                    bak_path.unlink()  # a retry must not reuse a copy that may not be on disk
+                    bak_path.unlink()  # do not leave a copy that may not be on disk
                 return str(bak_path) + _BACKUP_FAILED

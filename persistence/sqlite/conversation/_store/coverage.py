@@ -381,20 +381,21 @@ def _held_row_matches(
     """The one row *message* can be, ``[]`` when it names none safely, None when that is ambiguous.
 
     A row is a candidate only if it is active at or below the watermark (all the compressor saw)
-    and its stored uid does not contradict the dict's. The uid wins first: a live row it names is
-    the dict's when it still holds the dict's payload or another dict already claimed it, and a
-    uid that only names rows that left active history names nothing to archive. Otherwise equal
-    text decides, with rows another dict already claimed taken out only to break a tie, so a fresh
-    uid or a stale dict never claims a different occurrence, and a duplicate of a claimed dict is a
-    no-op rather than an abandoned proof.
+    and its stored uid does not contradict the dict's. The uid wins first: the one live row it names
+    is the dict's when it still holds the dict's payload or another dict already claimed it, and
+    names nothing when it changed after the load (it stays live, with the edit); a uid that only
+    names rows that left active history names nothing either. Otherwise equal text decides, with
+    rows another dict already claimed taken out only to break a tie, so a fresh uid never claims a
+    different occurrence, and a duplicate of a claimed dict is a no-op rather than an abandoned proof.
     """
     uid = message_uid_or_none(message)
     if uid:
         named = conn.execute("SELECT * FROM messages WHERE session_id = ? AND message_uid = ?",
                              (session_id, uid)).fetchall()
         live = [row for row in named if row["active"] and (watermark is None or row["id"] <= watermark)]
-        if len(live) == 1 and (int(live[0]["id"]) in claimed or _same_payload(live[0], message)):
-            return [int(live[0]["id"])]
+        if len(live) == 1:
+            row_id = int(live[0]["id"])
+            return [row_id] if row_id in claimed or _same_payload(live[0], message) else []
         if not live and any(not row["active"] for row in named):
             return []
     text = [row_id for row_id in _matching_active_ids(holder, conn, session_id, message)

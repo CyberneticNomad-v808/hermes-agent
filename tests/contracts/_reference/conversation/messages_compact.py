@@ -77,8 +77,8 @@ def _held_row_matches(rows: Sequence[_StoredRow], held: HeldMessage, claimed: se
     if held.message_uid:
         named = [row for row in rows if row.message.message_uid == held.message_uid]
         live = [row for row in named if row.visibility is RowVisibility.ACTIVE and (floor is None or row.id <= floor)]
-        if len(live) == 1 and (live[0].id in claimed or _stored_identity(live[0]) == _held_identity(held)):
-            return [live[0].id]
+        if len(live) == 1:
+            return [live[0].id] if live[0].id in claimed or _stored_identity(live[0]) == _held_identity(held) else []
         if not live and any(row.visibility is not RowVisibility.ACTIVE for row in named):
             return []
     by_id = {row.id: row for row in active}

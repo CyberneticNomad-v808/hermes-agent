@@ -118,6 +118,16 @@ def _legacy_first(db, held):
     return held
 
 
+def _rewritten_after_load(db, held):
+    """Another surface edits a summarized prompt after the load; no other row holds its text."""
+    db._conn.execute("UPDATE messages SET content = 'ok, edited' WHERE message_uid = ?", (held[2]["message_uid"],))
+    db._conn.commit()
+    return held
+
+
+STORE_CHANGES = {"legacy_repeat_first": _legacy_first, "rewritten_after_load": _rewritten_after_load}
+
+
 IMAGE = [{"type": "text", "text": "look"}, {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}]
 # case -> (rows loaded with ids, rows loaded without ids, held-list transform, extra held dict)
 IDENTITY_CASES = {
@@ -137,6 +147,9 @@ IDENTITY_CASES = {
                         lambda held: [*held[:2], *map(_fresh_compaction_message_copy, held[2:])], None),
     "legacy_repeat_first": ([], [("user", "Q"), ("assistant", "A"), ("user", "again"), ("assistant", "x"),
                                  ("user", "again"), ("assistant", "y")], None, None),
+    # Its uid still names the edited row: the dict names nothing, and the edit stays live.
+    "rewritten_after_load": ([], [("user", "Q"), ("assistant", "A"), ("user", "ok"), ("assistant", "answer")],
+                             None, None),
 }
 
 
@@ -152,8 +165,8 @@ def test_held_identity_keeps_concurrent_rows(backend, scope_a, case, late):
         append_message(db, "sid", role, content)
     held = [*get_messages_as_conversation(db, "sid", include_row_ids=True)[:len(with_ids)],
             *get_messages_as_conversation(db, "sid", include_row_ids=False)[len(with_ids):]]
-    if case == "legacy_repeat_first":
-        held = _legacy_first(db, held)
+    if case in STORE_CHANGES:
+        held = STORE_CHANGES[case](db, held)
     held = transform(held) if transform else held
     if extra:
         held.append({**extra, "message_uid": "fresh-unstored-uid"})
@@ -170,3 +183,5 @@ def test_held_identity_keeps_concurrent_rows(backend, scope_a, case, late):
                         tail_count=1, covered_ids=covered, unresolved_held=unresolved)
     live = {row["message_uid"]: row["content"] for row in get_messages(db, "sid")}
     assert live.get(concurrent) == "ok"
+    if case == "rewritten_after_load":
+        assert live.get(held[2]["message_uid"]) == "ok, edited"

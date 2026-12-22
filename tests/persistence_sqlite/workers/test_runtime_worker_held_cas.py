@@ -160,3 +160,65 @@ def test_stale_archive_releases_the_journal_and_lease(worker):
     assert store.get_compression_lock_holder('owned') is None
     store.append_messages_batch('owned', [{'role': 'assistant', 'content': 'still writable'}])
     assert [m['content'] for m in store.get_messages_as_conversation('owned')] == ['first summary', 'still writable']
+
+def _archive_left_pending_then_overtaken(persistence, store, failure):
+    """A worker archive whose send fails with *failure* stays journaled; then another surface's
+    compaction commits, so replaying the archive is refused as ``stale_compaction``."""
+    from persistence.sqlite.conversation._store.messages import archive_and_compact
+
+    _flushed(store, 'answer')
+    held = store.get_messages_as_conversation('owned', repair_alternation=True)
+    wire = store.rpc
+
+    def failing(method, **params):
+        if params.get('operation') == 'compression.archive':
+            raise failure
+        return wire(method, **params)
+
+    store.rpc = failing
+    with pytest.raises(type(failure)):
+        store.archive_and_compact('owned', [{'role': 'user', 'content': 'loser'}],
+                                  covered_ids=[], unresolved_held=held)
+    store.rpc = wire
+    assert [e['operation'] for e in store.journal['pending']] == ['compression.archive']
+    archive_and_compact(persistence.holder(), 'owned', [{'role': 'user', 'content': 'winner'}])
+
+
+def test_reopening_over_a_stale_pending_archive_drops_it_and_starts(worker, tmp_path):
+    from agent.runtime_session_store import RuntimeSessionStore
+
+    persistence, store = worker
+    _owner_wire(persistence, store)
+    _archive_left_pending_then_overtaken(persistence, store, ConnectionError('owner gone'))
+    scope, rpc = dict(store.scope), store.rpc
+    store._outbox_owner.close()  # the worker process died with the archive still journaled
+
+    def unreachable(method, **params):
+        raise ConnectionError('owner still gone')
+
+    # Any other replay failure still aborts the reopen and keeps the entry for the next one.
+    with pytest.raises(ConnectionError):
+        RuntimeSessionStore(unreachable, scope, tmp_path / 'outbox')
+    reopened = RuntimeSessionStore(rpc, scope, tmp_path / 'outbox')
+    try:
+        assert reopened.failure is None and not reopened.journal['pending']
+        reopened.append_messages_batch('owned', [{'role': 'assistant', 'content': 'after'}])
+        assert [m['content'] for m in reopened.get_messages_as_conversation('owned')] == ['winner', 'after']
+    finally:
+        reopened.close()
+
+
+def test_write_after_a_refusal_drops_a_stale_archive_and_lands_once(worker):
+    from agent.runtime_session_store import WorkerHeldRowRewritten, WorkerRPCRefused
+
+    persistence, store = worker
+    _owner_wire(persistence, store)
+    _archive_left_pending_then_overtaken(persistence, store, WorkerRPCRefused('busy'))
+    store.append_messages_batch('owned', [{'role': 'assistant', 'content': 'after'}])
+    assert [m['content'] for m in store.get_messages_as_conversation('owned')] == ['winner', 'after']
+    assert store.failure is None and not store.journal['pending']
+    # An explicit replay of a stale archive still reports the typed conflict to its caller.
+    _archive_left_pending_then_overtaken(persistence, store, WorkerRPCRefused('busy'))
+    with pytest.raises(WorkerHeldRowRewritten):
+        store.retry_pending()
+    assert store.failure is None and not store.journal['pending']

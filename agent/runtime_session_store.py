@@ -401,7 +401,7 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
                 self.journal = {'scope': self.scope, 'next_sequence': 1, 'pending': []}
                 self._save(self.journal)
             if self.journal['pending']:
-                self.retry_pending()
+                self._replay_automatically()
             if reconciled and self.scope != dict(scope):
                 # Replay must land the journal exactly on the adopted assignment (a pending
                 # publication moves it to the child); anything else is not this successor's outbox.
@@ -478,7 +478,20 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
             return
         if not self._failure_retryable:
             raise WorkerPersistenceError(self.failure)
-        self.retry_pending()
+        self._replay_automatically()
+
+    def _replay_automatically(self):
+        """Replay the journal for a reopen or an unrelated write rather than the entry's own caller.
+
+        A stale archive is already retired from the journal (its failure cleared) when
+        ``retry_pending`` raises the typed conflict; nobody here holds the losing summary, so the
+        store is usable and the reopen or write goes on. The archive's own call and an explicit
+        ``retry_pending`` still see the conflict.
+        """
+        try:
+            self.retry_pending()
+        except WorkerHeldRowRewritten:
+            pass
 
     def _unsupported_dispatch(self, operation, payload):
         return (operation == 'delegation.dispatch' and not self.dispatch_receipts

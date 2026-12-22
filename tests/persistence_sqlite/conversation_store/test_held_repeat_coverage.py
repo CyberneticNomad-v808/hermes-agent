@@ -39,8 +39,12 @@ def _seed(db, head, held_rows):
 CASES = {
     # The user really said it twice; another surface appends the same exchange a third time.
     "true_repeat_keeps_the_echo": ([("user", "U1"), ("assistant", "A1")], [*PAIR, *PAIR], PAIR),
+    # Both copies are summarized: two held dicts must name two rows, not the first copy twice.
+    "summarized_repeat_names_each_copy": ([("user", "U1"), ("assistant", "A1")],
+                                          [*PAIR, *PAIR, ("user", "U3"), ("assistant", "A3")], PAIR),
     # An older identical row is already named by its id: the first text match is that row, not the held one.
-    "older_identical_row_is_not_the_held_one": ([("user", "U1"), *PAIR], [("user", "U2"), *PAIR], PAIR),
+    "older_identical_row_is_not_the_held_one": ([("user", "U1"), *PAIR],
+                                                [("user", "U2"), *PAIR, ("user", "U3"), ("assistant", "A3")], PAIR),
     # The same text under both roles must not let one role's dict claim the other's row.
     "equal_text_across_roles": ([("user", "U1"), ("assistant", "A1")],
                                 [("user", "same"), ("assistant", "same")] * 2, [("user", "same"), ("assistant", "same")]),

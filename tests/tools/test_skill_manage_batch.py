@@ -168,15 +168,19 @@ class TestSkillManageBatch(unittest.TestCase):
         def interrupt_after_write(payload, **kwargs):
             result = dispatch(payload, **kwargs)
             self.assertTrue(json.loads(result)["success"])
-            raise KeyboardInterrupt
+            raise error
 
-        with patch.object(self.smt, "_skill_manage_from", interrupt_after_write), self.assertRaises(KeyboardInterrupt):
-            self._call("fresh", [
-                {"action": "create", "content": SK.format(n="fresh")},
-                {"action": "write_file", "file_path": "references/a.md", "file_content": "a"},
-            ])
-        self.assertFalse(os.path.exists(os.path.join(self.home, "skills", "fresh")))
-        self.assertEqual(skill_ledger.list_entries("fresh"), [])
+        for error in (KeyboardInterrupt, RuntimeError):
+            with self.subTest(error=error), patch.object(self.smt, "_skill_manage_from", interrupt_after_write):
+                ops = [{"action": "create", "content": SK.format(n="fresh")},
+                       {"action": "write_file", "file_path": "references/a.md", "file_content": "a"}]
+                if error is KeyboardInterrupt:
+                    with self.assertRaises(KeyboardInterrupt):
+                        self._call("fresh", ops)
+                else:
+                    self.assertEqual(self._call("fresh", ops)["failed_index"], 0)
+                self.assertFalse(os.path.exists(os.path.join(self.home, "skills", "fresh")))
+                self.assertEqual(skill_ledger.list_entries("fresh"), [])
 
     def test_operation_exception_rolls_back_creation(self):
         from tools import skill_ledger, skill_usage

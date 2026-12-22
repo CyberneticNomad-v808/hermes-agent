@@ -391,6 +391,17 @@ def _skill_manage_batch(operations, default_name: str | None = None, task_id: st
         # Single-op path with the gate bypassed (the batch already cleared/staged it).
         results = []
         pending = []
+
+        def rollback_applied():
+            # Dispatch can queue a successful write before returning its result.
+            # Count that write on ordinary errors and cancellation alike.
+            applied = results
+            if len(pending) > len(results):
+                index = len(results)
+                op = operations[index]
+                applied = [*results, {"name": names[index], "action": op["action"], "file_path": op.get("file_path")}]
+            return _rollback(snapshots, applied, claims)
+
         # None while applying operations; retain recovery copies if rollback itself is interrupted.
         rollback_failed = None
         token = _smt._skill_gate_bypass.set(True)
@@ -400,7 +411,7 @@ def _skill_manage_batch(operations, default_name: str | None = None, task_id: st
                                        task_id=task_id, session_id=session_id, _pending=pending)
                 if not parsed.get("success"):
                     rollback_failed = True
-                    note, rollback_failed = _rollback(snapshots, results, claims)
+                    note, rollback_failed = rollback_applied()
                     return _batch_failure(i, op, names[i], parsed, note)
                 entry = {"name": names[i], "action": op["action"],
                          "file_path": op.get("file_path"), "success": True}
@@ -415,11 +426,7 @@ def _skill_manage_batch(operations, default_name: str | None = None, task_id: st
             # from a requested operation: the path may belong to someone else.
             if rollback_failed is None:
                 rollback_failed = True
-                if len(pending) > len(results):
-                    index = len(results)
-                    op = operations[index]
-                    results.append({"name": names[index], "action": op["action"], "file_path": op.get("file_path")})
-                _, rollback_failed = _rollback(snapshots, results, claims)
+                _, rollback_failed = rollback_applied()
             raise
         finally:
             _smt._skill_gate_bypass.reset(token)

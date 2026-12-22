@@ -237,6 +237,26 @@ class TestSkillManageBatch(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(self.home, "skills", "blocked")))
         self.assertFalse(os.path.exists(os.path.join(self.home, "skills", "second")))
 
+    def test_metadata_change_does_not_keep_rejected_skill_live(self):
+        path = os.path.join(self.home, "skills", "fresh", "SKILL.md")
+
+        def reject(*args):
+            os.utime(path, (1, 1))
+            return "rejected scan"
+
+        with patch.object(self.smt, "_security_scan_skill", reject):
+            result = self._call("fresh", [{"action": "create", "content": SK.format(n="fresh")}])
+        self.assertIn("rejected scan", result["error"])
+        self.assertFalse(os.path.exists(path))
+
+    def test_failed_create_removes_its_new_category(self):
+        result = self._call("fresh", [
+            {"action": "create", "category": "new", "content": SK.format(n="fresh")},
+            {"action": "patch", "old_string": "absent", "new_string": "no"},
+        ])
+        self.assertEqual(result["failed_index"], 1)
+        self.assertFalse(os.path.exists(os.path.join(self.home, "skills", "new")))
+
     def test_blocked_scan_after_create_allows_retry(self):
         with patch.object(self.smt, "_security_scan_skill", side_effect=[None, "blocked"]):
             result = self._call("fresh", [

@@ -9,11 +9,13 @@ from hermes_cli.skill_catalog import provenance
 from hermes_constants import mkdir_under_hermes_home
 from tools.skill_usage import skill_file_lock
 
+import hashlib
 import json
 import logging
 import os
 import posixpath
 import shutil
+import stat
 import tempfile
 from pathlib import Path
 
@@ -265,7 +267,15 @@ def _file_version(path):
         s = path.lstat()
     except FileNotFoundError:
         return None
-    return s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns
+    # Permission and timestamp changes are not new authorship; byte or inode changes are.
+    if stat.S_ISLNK(s.st_mode):
+        content = os.readlink(path).encode()
+    elif stat.S_ISREG(s.st_mode):
+        content = path.read_bytes()
+    else:
+        content = None
+    digest = None if content is None else hashlib.sha256(content).digest()
+    return s.st_dev, s.st_ino, stat.S_IFMT(s.st_mode), digest
 
 
 @dataclass
@@ -273,6 +283,17 @@ class _BatchWrites:
     events: list = field(default_factory=list)
     created: dict = field(default_factory=dict)
     versions: dict = field(default_factory=dict)
+    parents: list = field(default_factory=list)
+
+
+def _note_new_parents(skill_dir: Path, root: Path):
+    """Remember category folders a batch create is about to make."""
+    if (writes := _batch_writes.get()) is None:
+        return
+    for parent in skill_dir.parents:
+        if parent == root or not parent.is_relative_to(root) or parent.exists():
+            break
+        writes.parents.append(parent)
 
 
 _batch_writes: ContextVar[_BatchWrites | None] = ContextVar("skill_batch_writes", default=None)
@@ -343,6 +364,9 @@ def _rollback_writes(snapshots, writes, claims):
             continue
         applied.append({"name": owner, "action": action, "file_path": None if label == "SKILL.md" else label})
     note, failed = _rollback(snapshots, applied, claims, writes)
+    for parent in writes.parents:
+        with suppress(OSError):
+            parent.rmdir()  # Only an empty category created by this batch.
     if skipped:
         return "; ".join(skipped + ([note] if failed else [])), True
     return note, failed

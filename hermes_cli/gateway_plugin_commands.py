@@ -28,7 +28,7 @@ _CATEGORY = "Plugin commands"  # tui_gateway/command_discovery.py
 GONE = object()  # run(): the gateway no longer has the command; the caller dispatches the name again
 STOPPED = object()  # call_unbounded(): Ctrl+C stopped the wait (the stopped line is printed)
 _GONE_LINE = "  /{}: the gateway no longer has this plugin command; nothing was run."
-_SKILLS_RETRY_S = 30.0  # skills(): how long a live gateway's failed catalog read stands (it can block that long)
+_SKILLS_RETRY_S = 30.0  # typing: how long a live gateway's failed skill read stands (it can block that long)
 _CHOICE_POLL_S = 0.1  # how often a running command's clarify requests are looked for
 _STOPPED_LINE = "  /{}: stopped waiting. The command keeps running in the gateway and its reply will not be shown."
 
@@ -74,6 +74,7 @@ def _read(cli, connection):
         cli._gateway_busy_plugin_commands = (served, frozenset(
             name.lstrip("/") for name in catalog.get("plugin_busy_commands") or () if isinstance(name, str)))
         cli._gateway_skills = ((*served, rev), skills, str(catalog.get("warning") or ""))
+        cli._gateway_skills_failed = None  # answered since: coming back to a session that failed asks again
     return found
 
 
@@ -116,12 +117,13 @@ def _cached(cli, connection):
     return found if boundary == _boundary(cli, connection) else None
 
 
-def skills(cli, *, notes=False):
+def skills(cli, *, notes=False, typing=False):
     """``{"/key": {name, description}}`` of the session's skill commands from the gateway's catalog
     (``notes``: its one-line notice instead, e.g. skills a built-in command shadows), or None off the
-    gateway. A failed refresh keeps only this session's last list from the same connection epoch, and
-    is not repeated for :data:`_SKILLS_RETRY_S`: the prompt looks skills up on its UI thread at every
-    key. A skill change, session switch, redial, hang-up or :func:`invalidate` asks again at once."""
+    gateway. A failed refresh keeps only this session's last list from the same connection epoch.
+    ``typing``: the prompt's own lookup, on its UI thread at every key, does not repeat a failed read for
+    :data:`_SKILLS_RETRY_S`; a skill change, session switch, redial, hang-up or :func:`invalidate` asks
+    again at once. What the user asked for (``/help``, Ctrl+P, a submitted command) never waits that out."""
     from hermes_cli.gateway_side import connection_for
     connection = connection_for(cli)
     if connection is None:
@@ -130,13 +132,15 @@ def skills(cli, *, notes=False):
     wanted = (*_boundary(cli, connection), _skills_rev(connection))
     if _hung_up(connection) or boundary != wanted:
         failed, retry_at = getattr(cli, "_gateway_skills_failed", None) or (None, 0.0)
-        if _hung_up(connection) or failed != wanted or time.monotonic() >= retry_at:
+        if not typing or _hung_up(connection) or failed != wanted or time.monotonic() >= retry_at:
             try:
                 _read(cli, connection)
             except GatewayClientError as exc:
                 logger.debug("commands.catalog unavailable: %s", exc)
-                # Timed from the failure, which may itself have taken the whole RPC timeout.
-                cli._gateway_skills_failed = (wanted, time.monotonic() + _SKILLS_RETRY_S)
+                # Timed from the failure, which may itself have taken the whole RPC timeout; one that
+                # lands after a session switch says nothing about a later return to that session.
+                if _boundary(cli, connection) == wanted[:-1]:
+                    cli._gateway_skills_failed = (wanted, time.monotonic() + _SKILLS_RETRY_S)
         # Keep the stale revision so a later lookup retries. A redial or session switch
         # during the read must never expose the previous session's menu.
         boundary, found, warning = getattr(cli, "_gateway_skills", None) or (None, {}, "")
@@ -147,8 +151,9 @@ def skills(cli, *, notes=False):
 
 def skill_notes(cli):
     """``/help skills`` notes (skills a built-in command shadows): the gateway's notice on its session,
-    else this process's own scan."""
-    notice = skills(cli, notes=True)
+    else this process's own scan. ``/help skills`` has just asked for the list: its answer, or its
+    failure, stands for the notice too (``typing``), so one request never waits on the gateway twice."""
+    notice = skills(cli, notes=True, typing=True)
     if notice is not None:
         return [notice] if notice else []
     from agent.skill_commands import skill_command_collision_note

@@ -311,19 +311,12 @@ def _clock(monkeypatch):
 def test_typing_after_a_failed_skill_refresh_waits_on_the_gateway_once(monkeypatch, loaded, cleared_by):
     """The prompt's ghost text looks skills up on the UI thread at every key, so a gateway that cannot
     answer is asked once, not once per key; whatever could change its answer asks again at once."""
-    from prompt_toolkit.document import Document
-
-    from hermes_cli.commands_completion import SlashCommandAutoSuggest, cli_slash_completer
-    from hermes_cli.gateway_plugin_commands import invalidate, skills
+    from hermes_cli.gateway_plugin_commands import invalidate
     clock = _clock(monkeypatch)
     conn = _Conn({})
     conn.extra = {"skills": ["/plain", "/planner"], "warning": "a notice"}
     c = _cli(monkeypatch, conn)
-    suggest = SlashCommandAutoSuggest(completer=cli_slash_completer(c))
-
-    def ghost(text):
-        found = suggest.get_suggestion(None, Document(text))
-        return found and found.text
+    ghost = _typing(c)
     if loaded:
         assert ghost("/plain /plan") == "ner"
         conn.skills_rev += 1
@@ -332,10 +325,9 @@ def test_typing_after_a_failed_skill_refresh_waits_on_the_gateway_once(monkeypat
     for end in range(len("/plain "), len("/plain /plan") + 1):
         shown = ghost("/plain /plan"[:end])
     assert shown == ("ner" if loaded else None)
-    assert skills(c, notes=True) == ("a notice" if loaded else "")
     assert _catalog_reads(conn) == before + 1
 
-    conn.catalog_error, conn.extra = None, {"skills": ["/fresh"]}
+    conn.catalog_error, conn.extra = None, {"skills": ["/fresh", "/fresher"]}
     if cleared_by == "time":
         clock[0] += 60
     elif cleared_by == "skills_changed":
@@ -348,15 +340,86 @@ def test_typing_after_a_failed_skill_refresh_waits_on_the_gateway_once(monkeypat
         conn.closed = True
     else:
         invalidate(c)
-    assert set(skills(c) or ()) == {"/fresh"}
+    assert ghost("/fresher /fre") == "sh"
     assert _catalog_reads(conn) == before + 2
+
+
+def _typing(c):
+    """``ghost(text)``: the prompt's ghost text, as its UI thread asks for it at every key."""
+    from prompt_toolkit.document import Document
+
+    from hermes_cli.commands_completion import SlashCommandAutoSuggest, cli_slash_completer
+    suggest = SlashCommandAutoSuggest(completer=cli_slash_completer(c))
+
+    def ghost(text):
+        found = suggest.get_suggestion(None, Document(text))
+        return found and found.text
+    return ghost
+
+
+@pytest.mark.parametrize("recovered", [True, False])
+@pytest.mark.parametrize("surface", ["help", "palette"])
+def test_an_explicit_skill_request_asks_the_gateway_while_typing_waits(monkeypatch, capsys, surface, recovered):
+    """Only typing waits out a failed read: ``/help skills`` and Ctrl+P ask once themselves. A gateway
+    that still fails keeps the last list and its notice, and typing keeps waiting."""
+    _clock(monkeypatch)
+    conn = _Conn({})
+    conn.extra = {"skills": ["/plain", "/planner"], "warning": "old notice"}
+    c = _cli(monkeypatch, conn)
+    ghost = _typing(c)
+    assert ghost("/plain /plan") == "ner"
+    conn.skills_rev += 1
+    conn.catalog_error = GatewayClientError("busy")
+    assert ghost("/plain /plan") == "ner"
+    if recovered:
+        conn.catalog_error, conn.extra = None, {"skills": ["/fresh"], "warning": "new notice"}
+    before = _catalog_reads(conn)
+    if surface == "help":
+        c.show_help("skills")
+        out = capsys.readouterr().out
+        assert ("new notice" in out, "old notice" in out) == (recovered, not recovered)
+        listed = {name for name in ("/plain", "/planner", "/fresh") if name in out}
+    else:
+        listed = {row[0] for row in c._build_command_palette_entries()} & {"/plain", "/planner", "/fresh"}
+    assert listed == ({"/fresh"} if recovered else {"/plain", "/planner"})
+    assert ghost("/plain /plan") == (None if recovered else "ner")
+    assert _catalog_reads(conn) == before + 1  # one read answers the list, its notice and later typing
+
+
+@pytest.mark.parametrize("failure_lands", ["before_the_switch", "after_the_switch"])
+def test_returning_to_a_session_whose_skill_read_failed_asks_again(monkeypatch, failure_lands):
+    """A's failed read must not silence A after B was read, even if it was still in flight at the switch."""
+    _clock(monkeypatch)
+    conn = _Conn({})
+    c = _cli(monkeypatch, conn)
+    ghost = _typing(c)
+
+    def visit_b():
+        c.session_id, conn.catalog_error, conn.extra = "b", None, {"skills": ["/bee", "/beetle"]}
+        assert ghost("/bee /beet") == "le"
+    conn.catalog_error = GatewayClientError("busy")
+    if failure_lands == "before_the_switch":
+        ghost("/aye /ay")
+        visit_b()
+    else:
+        answer = conn.call_tagged
+
+        def late_failure(method, **params):
+            conn.call_tagged = answer
+            visit_b()
+            raise GatewayClientError("busy")
+        conn.call_tagged = late_failure
+        ghost("/aye /ay")
+    c.session_id, conn.extra = "local-s", {"skills": ["/aye", "/ayers"]}
+    before = _catalog_reads(conn)
+    assert ghost("/aye /ay") == "ers"
+    assert _catalog_reads(conn) == before + 1
 
 
 @pytest.mark.parametrize("failure", ["transport", "discovery"])
 def test_failed_skill_refresh_keeps_only_same_session_and_retries(monkeypatch, failure):
     from hermes_cli.gateway_plugin_commands import skills
 
-    clock = _clock(monkeypatch)
     conn = _Conn({})
     conn.extra = {"skills": ["/plain"], "warning": "old notice"}
     cli = _cli(monkeypatch, conn)
@@ -369,7 +432,6 @@ def test_failed_skill_refresh_keeps_only_same_session_and_retries(monkeypatch, f
     assert set(skills(cli) or ()) == {"/plain"}
     assert skills(cli, notes=True) == "old notice"
     conn.catalog_error, conn.extra = None, {"skills": ["/fresh"]}
-    clock[0] += 60
     assert set(skills(cli) or ()) == {"/fresh"}
     conn.catalog_error = GatewayClientError("unavailable")
     conn.skills_rev += 1

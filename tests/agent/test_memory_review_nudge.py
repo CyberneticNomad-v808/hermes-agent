@@ -35,7 +35,9 @@ def _agent(*, skip=False):
     a = AIAgent(model="openai/gpt-4o-mini", provider="openrouter", api_key="sk-dummy",
                 base_url="http://127.0.0.1:9/v1", quiet_mode=True, skip_context_files=True,
                 skip_memory=True, skip_background_review=skip, platform="cli")
-    a._spawn_background_review = MagicMock()
+    a._scheduled = []
+    a._spawn_raises = 0
+    a._spawn_background_review = MagicMock(side_effect=lambda **kw: _spawn(a, kw))
     for name in ("_save_trajectory", "_cleanup_task_resources", "_persist_session", "clear_interrupt",
                  "_sync_external_memory_for_turn", "_emit_status", "_safe_print",
                  "_apply_persist_user_message_override"):
@@ -56,6 +58,13 @@ def _agent(*, skip=False):
     a._turn_failed_file_mutations = {}
     a._db_flush_scan_prefix = None
     return a
+
+
+def _spawn(a, kw):
+    if a._spawn_raises:
+        a._spawn_raises -= 1
+        raise RuntimeError("boom")
+    a._scheduled.append(kw)
 
 
 def _turn(a, runtime, iters=0, *, final="ok", interrupted=False, vetoed=False, memory_tool=False):
@@ -79,9 +88,8 @@ def _turn(a, runtime, iters=0, *, final="ok", interrupted=False, vetoed=False, m
 
 
 def _reviews(a, key):
-    calls = a._spawn_background_review.call_args_list
-    raised = 1 if isinstance(a._spawn_background_review.side_effect, list) and calls else 0
-    return sum(1 for c in calls if c.kwargs.get(key)) - raised
+    """Reviews actually scheduled: spawn calls carrying ``key`` that did not raise."""
+    return sum(1 for kw in a._scheduled if kw.get(key))
 
 
 _ENDINGS = {
@@ -98,7 +106,7 @@ def test_unscheduled_due_review_runs_once_on_next_completed_turn(runtime, kind, 
         pytest.skip("a pre_llm_call veto ends only chat-loop turns")
     a = _agent()
     if ending == "spawn_raises":
-        a._spawn_background_review.side_effect = [RuntimeError("boom"), None, None]
+        a._spawn_raises = 1
     key = f"review_{'skills' if kind == 'skill' else 'memory'}"
     if kind == "skill":
         _turn(a, runtime, 12, **_ENDINGS[ending])  # due at 10

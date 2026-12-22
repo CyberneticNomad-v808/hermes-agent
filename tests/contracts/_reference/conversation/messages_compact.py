@@ -72,7 +72,7 @@ def _matching_active_ids(active: Sequence[_StoredRow], held: HeldMessage) -> lis
 
 
 def _held_row_matches(rows: Sequence[_StoredRow], held: HeldMessage, claimed: set[int], floor: Optional[int],
-                      session_id: Optional[SessionId] = None) -> Optional[list[int]]:
+                      session_id: SessionId) -> Optional[list[int]]:
     """The one row a held message can be (``coverage._held_row_matches``): ``[]`` when it names none safely, None when ambiguous. Candidates are active at or below ``floor`` with no contradicting uid; a uid-named live row is the message's when its identity still equals it or it is already claimed, else when the load's ``db_row_snapshot`` still equals the row's version (a re-render in memory; a changed version or no snapshot names nothing). A uid naming only rows that left active history names nothing, unless a compaction archived one and the message came from storage (persisted or a snapshot): that history is stale and the commit raises ``HeldRowRewritten``. Otherwise equal text decides, and only for a message from storage (its snapshot, when given, must equal the row's), though repeated open text still abandons the proof; claimed rows only break a tie."""
     active = [row for row in rows if row.visibility is RowVisibility.ACTIVE]
     from_storage = held.persisted or held.db_row_snapshot is not None
@@ -151,7 +151,7 @@ def _merged_run(active: Sequence[_StoredRow], held: HeldMessage, floor: Optional
 
 
 def _proved_ids(rows: Sequence[_StoredRow], coverage: Optional[HeldCoverage], floor: Optional[int],
-               session_id: Optional[SessionId] = None) -> Optional[tuple[list[int], set[int]]]:
+               session_id: SessionId) -> Optional[tuple[list[int], set[int]]]:
     """``(ids a coverage proof archives as summarized, ids merged into another held message)`` (``SessionCoverageMixin._proved_coverage``) over the transcript's *rows*, or None to fall back to the watermark: a persisted held message that names no row, any ambiguous one, a retired row that matches no single row and a merged message whose run cannot be named abandon the proof. A message that records its own row is named by that record alone; messages that carry a uid are named first."""
     if coverage is None:
         return None

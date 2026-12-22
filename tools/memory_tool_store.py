@@ -381,7 +381,8 @@ class MemoryStore:
                    usage=self._usage(target),
                    **({"closest_entries": closest_entries} if closest_entries else {})))
 
-    def _mutate(self, target: str, mutate, *, skip_drift: bool = False, preview: bool = False) -> dict[str, Any]:
+    def _mutate(self, target: str, mutate, *, skip_drift: bool = False, preview: bool = False,
+                removed: Optional[list[str]] = None) -> dict[str, Any]:
         """Lock, re-read from disk, run ``mutate(entries, limit)`` -> ``(new_entries, message)``
         or an error dict, then persist and return the success response. The reload aborts
         on an existing-but-unreadable file (even append-only ``add`` rewrites the whole
@@ -392,7 +393,9 @@ class MemoryStore:
         convention) — e.g. the full text a replace overwrote (#117952). ANY dict the closure
         returns is passed through verbatim and nothing is persisted: error dicts, or the
         success payload of a read-only lookup (``resolve_entry``). A preview supplies the proposed
-        entries and pin fields so drift is checked before returning without a backup or write."""
+        entries and pin fields so drift is checked before returning without a backup or write.
+        *removed* collects the entries the closure deleted by a remove that names the FULL entry:
+        once every oversized entry is among them, text may be added beside the delete."""
         from tools.context import host_feature_enabled
         if not host_feature_enabled("builtin_memory"):
             return {"success": False, "error": "Memory is not available to a hosted agent."}
@@ -405,8 +408,9 @@ class MemoryStore:
             before = list(dict.fromkeys(self._parse_entries(raw)))
             self._set_entries(target, before)
             FAILURE_CLASS.set("other")  # read below: only this closure's refusal counts
-            result = mutate(self._entries_for(target), self._char_limit(target))
-            if oversized:
+            limit = self._char_limit(target)
+            result = mutate(self._entries_for(target), limit)
+            if oversized and not {e for e in before if len(e) > limit} <= set(removed or ()):
                 if isinstance(result, dict):
                     blocked = result.get("success") is False and FAILURE_CLASS.get() == "over_budget"
                 else:
@@ -422,7 +426,6 @@ class MemoryStore:
             # back under a lowered limit, so a write that only deletes entries proceeds; one that
             # drops an oversized entry keeps the snapshot first, as it may hold appended text.
             if oversized:
-                limit = self._char_limit(target)
                 if any(len(e) > limit for e in before if e not in result[0]):
                     bak = self._drift_backup(target, raw)
                     if bak.endswith(_BACKUP_FAILED):  # no copy, no delete of possibly glued text
@@ -615,7 +618,8 @@ class MemoryStore:
         """Dry-run ``apply_batch`` under the lock without persisting: the same content scan,
         op walk, empty-store and budget checks, so it fails exactly where the direct batch
         would; on success ``{"success": True, "matched_entries": [...]}`` — per op, the FULL
-        entry its replace/remove selects now (None for add), in batch order."""
+        entry its replace/remove selects now (None for add), in batch order. The verdict is for
+        the batch with those entries pinned, as approval replays it."""
         return self._batch(target, operations, commit=False)
 
     def _batch(self, target: str, operations: list[dict[str, Any]], *, commit: bool) -> dict[str, Any]:
@@ -630,6 +634,8 @@ class MemoryStore:
             scan_error = op.get("action") in {"add", "replace"} and op.get("content") and _scan_memory_content(op["content"])
             if scan_error:
                 return _error(f"Operation {i + 1}: {scan_error}", "scan_blocked")
+
+        removed_whole: list[str] = []  # entries deleted by a remove that names the full entry
 
         def _apply(entries, limit):
             working = list(entries)  # only committed if the whole batch validates
@@ -649,6 +655,10 @@ class MemoryStore:
                 if msg:  # a failed op's second value is its closest_entries (or None)
                     return self._batch_failure(target, msg, failure_class, closest_entries=previous_content)
                 matched.append(previous_content)
+                # A short old_text may select an entry that outside text was glued onto since the caller
+                # read it. Only the whole entry (typed, or pinned for the approver) shows intent to drop it.
+                if act == "remove" and (not commit or previous_content in (op.get("matched_entry"), old_text)):
+                    removed_whole.append(previous_content)
                 if after is not None:
                     produced[i + 1] = after
             if entries and not working and not (len(ops) == 1 and ops[0].get("action") == "remove"):
@@ -694,7 +704,7 @@ class MemoryStore:
             if removed:
                 replaced_fields["removed_entries"] = removed
             return working, f"Applied {len(operations)} operation(s).", replaced_fields
-        return self._mutate(target, _apply, preview=not commit)
+        return self._mutate(target, _apply, preview=not commit, removed=removed_whole)
 
     def format_for_system_prompt(self, target: str) -> Optional[str]:
         """Frozen load-time snapshot (NOT live state — mid-session writes don't touch

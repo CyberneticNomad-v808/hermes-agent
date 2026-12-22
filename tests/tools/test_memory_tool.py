@@ -745,6 +745,31 @@ class TestExternalDriftGuard:
         assert store.remove("memory", "User likes")["drift_backup"] == refused[0] == refused[1]
         assert Path(refused[0]).read_bytes() == drifted
 
+    def test_approved_remove_and_add_replaces_only_the_reviewed_oversized_entry(self, store, monkeypatch):
+        """One reviewed batch may drop an oversized entry and add text. It is refused once that
+        entry changed, and a direct batch naming only part of the entry stays refused."""
+        from approval import write_approval as wa
+        from tools.memory_tool import apply_memory_pending
+        store.add("memory", "Keep me.")
+        store.add("memory", "User likes brevity.")
+        path = self._plant_drift(store)
+        drifted = path.read_bytes()
+        ops = [{"action": "remove", "old_text": "User likes"}, {"action": "add", "content": "New fact."}]
+        assert store.apply_batch("memory", ops)["success"] is False
+        assert path.read_bytes() == drifted
+        staged = []
+        monkeypatch.setattr(wa, "evaluate_gate", lambda *a, **k: wa.GateDecision(allow=False, blocked=False, message="held"))
+        monkeypatch.setattr(wa, "stage_write", lambda kind, payload, **k: staged.append(payload) or {"id": "1"})
+        assert json.loads(memory_tool(target="memory", store=store, operations=ops))["success"] is True
+
+        path.write_bytes(drifted + b" added since")  # still matches old_text, but was never reviewed
+        assert apply_memory_pending(staged[0], store)["success"] is False
+        assert path.read_bytes() == drifted + b" added since"
+        path.write_bytes(drifted)
+        result = apply_memory_pending(staged[0], store)
+        assert result["success"] is True and Path(result["drift_backup"]).read_bytes() == drifted
+        assert MemoryStore._read_file(path) == ["Keep me.", "New fact."]
+
     def test_drift_guard_also_protects_user_target(self, store):
         """USER.md gets the same guarantee as MEMORY.md."""
         store.add("user", "Some preference.")

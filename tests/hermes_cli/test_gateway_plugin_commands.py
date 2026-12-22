@@ -328,18 +328,14 @@ def test_typing_after_a_failed_skill_refresh_waits_on_the_gateway_once(monkeypat
     assert _catalog_reads(conn) == before + 1
 
     conn.catalog_error, conn.extra = None, {"skills": ["/fresh", "/fresher"]}
-    if cleared_by == "time":
-        clock[0] += 60
-    elif cleared_by == "skills_changed":
-        conn.skills_rev += 1
-    elif cleared_by == "session":
-        c.session_id = "local-s2"
-    elif cleared_by == "redial":
-        conn.epoch += 1
-    elif cleared_by == "hang_up":
-        conn.closed = True
-    else:
-        invalidate(c)
+    {
+        "time": lambda: clock.__setitem__(0, clock[0] + 60),
+        "skills_changed": lambda: setattr(conn, "skills_rev", conn.skills_rev + 1),
+        "session": lambda: setattr(c, "session_id", "local-s2"),
+        "redial": lambda: setattr(conn, "epoch", conn.epoch + 1),
+        "hang_up": lambda: setattr(conn, "closed", True),
+        "invalidate": lambda: invalidate(c),
+    }[cleared_by]()
     assert ghost("/fresher /fre") == "sh"
     assert _catalog_reads(conn) == before + 2
 

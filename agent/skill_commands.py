@@ -509,6 +509,31 @@ def _signature_without(signature: Optional[tuple], lost_roots: set[str]) -> tupl
     return (tuple((root, () if root in lost_roots else tree) for root, tree in signature[0]), *signature[1:])
 
 
+def _expire_partial_menus(home, project) -> None:
+    """A complete probe means a partial menu needs rebuilding even if its signature hasn't changed."""
+    with _publish_lock:
+        for partial in _partial_maps:
+            if partial[1:] == (home, project):
+                _partial_maps[partial] = False
+
+
+def _cached_profile_parses(key: tuple, signature: Optional[tuple], profile_sig: Optional[tuple], *,
+                           reuse_parses: bool) -> dict[str, Optional[tuple[dict, str, str]]] | None:
+    """Reuse parsed profile files across projects, but honor an explicit scan of a current menu."""
+    if profile_sig is None:
+        return None
+    profile_key = key[:2]
+    with _publish_lock:
+        if not reuse_parses and key in _skill_commands_by_key and _skill_commands_sig_by_key.get(key) == signature:
+            return None
+        slot = _profile_skill_commands_by_key.get(profile_key)
+        if slot is None or slot[0] != profile_sig:
+            return None
+        _profile_skill_commands_by_key.pop(profile_key)
+        _profile_skill_commands_by_key[profile_key] = slot
+        return dict(slot[1])
+
+
 def scan_skill_commands(*, reuse_parses: bool = False, publish: bool = True) -> dict[str, dict[str, Any]]:
     """Scan skill dirs and return {"/skill-name": {name, description, skill_md_path, skill_dir}}.
     Builds a local map and publishes once at the end: writing straight into the
@@ -530,16 +555,7 @@ def scan_skill_commands(*, reuse_parses: bool = False, publish: bool = True) -> 
     signature = _skill_dirs_signature()
     profile_key = (platform, home)
     profile_sig = _profile_signature_from(signature)
-    cached_profile: dict[str, Optional[tuple[dict, str, str]]] | None = None
-    if profile_sig is not None:
-        with _publish_lock:
-            explicit_rescan = not reuse_parses and key in _skill_commands_by_key and _skill_commands_sig_by_key.get(key) == signature
-            if not explicit_rescan:
-                slot = _profile_skill_commands_by_key.get(profile_key)
-                if slot is not None and slot[0] == profile_sig:
-                    cached_profile = dict(slot[1])
-                    _profile_skill_commands_by_key.pop(profile_key, None)
-                    _profile_skill_commands_by_key[profile_key] = slot
+    cached_profile = _cached_profile_parses(key, signature, profile_sig, reuse_parses=reuse_parses)
     commands: dict[str, dict[str, Any]] = {}
     gates: _OfferGates = {}
     new_profile_entries: dict[str, Optional[tuple[dict, str, str]]] = {}
@@ -582,10 +598,7 @@ def scan_skill_commands(*, reuse_parses: bool = False, publish: bool = True) -> 
         _note_scan_failure("scan")
     if not publish:
         if scan_ok and not lost_roots:
-            with _publish_lock:
-                for partial in _partial_maps:
-                    if partial[1:] == (home, project):
-                        _partial_maps[partial] = False
+            _expire_partial_menus(home, project)
         return {}
     # Publish the scanned map atomically: a reader must see a consistent
     # (key, map) pair. Only the publish/lookup pair is locked; the scan above

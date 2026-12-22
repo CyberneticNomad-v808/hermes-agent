@@ -146,6 +146,18 @@ def test_a_carried_turn_with_no_stored_row_does_not_shift_the_tail_it_ends(backe
     assert (states[q1.id], states[a1.id]) == (RowVisibility.COMPACTION_ARCHIVED, RowVisibility.COMPACTION_ARCHIVED)
 
 
+def test_a_bare_carried_copy_rewinds_the_original_it_repeats(backend, scope_a):
+    repo = backend.open(scope_a).messages
+    q1, a1, q2, a2 = _seed(repo, _msg("q1", 0), _msg("a1", 1, "assistant"), _msg("q2", 2),
+                           _msg("a2", 3, "assistant", message_uid="a" * 32))
+    # A plugin engine hands the kept reply back with no row id or uid: it is still the copy of a2, not new history.
+    repo.compact(SESSION, [_msg("SUMMARY", 5), _msg("a2", 3, "assistant")], watermark=repo.active_watermark(SESSION),
+                 carried_tail_count=1, coverage=HeldCoverage(covered_ids=(q1.id, a1.id, q2.id, a2.id)))
+    states = _states(repo)
+    assert states[a2.id] == RowVisibility.REWOUND
+    assert {states[q1.id], states[a1.id], states[q2.id]} == {RowVisibility.COMPACTION_ARCHIVED}
+
+
 def test_a_named_proof_never_clones_a_second_model_switch(backend, scope_a):
     repo = backend.open(scope_a).messages
     orig = _seed(repo, _msg("Q", 1), _msg("A", 2, "assistant"))

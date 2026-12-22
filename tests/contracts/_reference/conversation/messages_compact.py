@@ -189,7 +189,7 @@ def _proved_ids(rows: Sequence[_StoredRow], coverage: Optional[HeldCoverage], fl
 
 
 def _tail_originals(rows: Sequence[_StoredRow], covered_active: list[int], tail: Sequence[NewMessage], merged_away: set[int]) -> list[int]:
-    """The covered rows the carried ``tail`` messages are copies of, by each one's own identity (``_tail_originals``): a ``repair_target`` whose row still holds its identity and the ids it lists in ``absorbed_row_ids``, else its uid, else (no uid) the newest uid-less covered row holding its identity. A message naming no covered row rewinds nothing; only a repaired transcript (rows merged or folded into another held message, or an id-less tail message standing for unnamed rows) keeps the newest-rows count, widened by each merged row."""
+    """The covered rows the carried ``tail`` messages are copies of, by each one's own identity (``_tail_originals``): a ``repair_target`` whose row still holds its identity and the ids it lists in ``absorbed_row_ids``, else its uid, else (naming nothing: a bare engine copy or a pre-uid message) the newest covered row holding its identity that no named message took. A message naming no covered row rewinds nothing; only a repaired transcript (rows merged or folded into another held message, or an id-less tail message standing for unnamed rows) keeps the newest-rows count, widened by each merged row."""
     def ids(m: NewMessage) -> list[int]:
         return [int(i) for i in (m.repair_target, *m.absorbed_row_ids) if i is not None and int(i) > 0]
 
@@ -204,7 +204,9 @@ def _tail_originals(rows: Sequence[_StoredRow], covered_active: list[int], tail:
     covered = set(covered_active)
     by_id = {row.id: row for row in rows if row.id in covered}
     taken: list[int] = []
-    for m in reversed(tail):
+    # Named messages (ids or uid) take theirs first; a bare one then takes the newest covered row holding it.
+    newest_first = list(tail)[::-1]
+    for m in sorted(newest_first, key=lambda m: not (ids(m) or m.message_uid)):
         identity = row_identity(m.role, m.content, m.tool_call_id, m.tool_calls)
         if named_ids := ids(m):
             target = None if m.repair_target is None else int(m.repair_target)
@@ -212,7 +214,7 @@ def _tail_originals(rows: Sequence[_StoredRow], covered_active: list[int], tail:
                       and (i != target or _stored_identity(by_id[i]) == identity)]
             continue
         uid = m.message_uid or None
-        named = [i for i, row in by_id.items() if i not in taken and (row.message.message_uid or None) == uid
+        named = [i for i, row in by_id.items() if i not in taken and (uid is None or row.message.message_uid == uid)
                  and _stored_identity(row) == identity]
         if named and (uid is None or len(named) == 1):
             taken.append(max(named))

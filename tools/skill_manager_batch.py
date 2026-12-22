@@ -263,7 +263,7 @@ def _provider_changed(before, directory):
     return data != before[0] or (before[1] is not None and inode != before[1])
 
 
-_batch_writes = ContextVar("skill_batch_writes", default=None)
+_batch_writes: ContextVar[list[tuple[Path, str, str]] | None] = ContextVar("skill_batch_writes", default=None)
 
 
 def _record_batch_write(directory, action, label):

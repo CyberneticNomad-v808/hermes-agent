@@ -2,17 +2,18 @@
 
 Drives the real ``finalize_turn`` (chat-completions loop) and the real
 ``codex_runtime._finish_codex_turn`` on a real ``AIAgent``. The turn-start memory tick is the
-real ``_tick_memory_nudge``; tool iterations, the mid-turn ``memory`` reset (``tool_executor``)
-and heavy side effects (persist, trajectory, usage recorders) are applied or stubbed by hand.
+real ``_tick_memory_nudge`` and a mid-turn ``memory`` call goes through the real tool executor;
+tool iterations are applied and heavy side effects (persist, trajectory, usage) stubbed by hand.
 
 Invariants: a due review that a turn ends without scheduling (interrupted, empty reply,
 ``pre_llm_call`` veto, spawn raised) is scheduled exactly once on the next completed turn; a due
-turn whose model already called ``memory`` schedules none; an agent that never forks reviews
+turn whose model already saved memory schedules none; an agent that never forks reviews
 (``skip_background_review``) schedules none on either runtime and keeps the plain cadence.
 """
 
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -67,24 +68,26 @@ def _spawn(a, kw):
     a._scheduled.append(kw)
 
 
-def _turn(a, runtime, iters=0, *, final="ok", interrupted=False, vetoed=False, memory_tool=False):
-    due = _tick_memory_nudge(a)
-    if memory_tool:  # tool_executor restarts the counter on an unblocked `memory` call
-        a._turns_since_memory = 0
+def _turn(a, runtime, iters=0, *, final="ok", interrupted=False, vetoed=False, save=None):
+    _tick_memory_nudge(a)
+    if save is not None:
+        args = json.dumps({"action": "add", "target": "memory", "content": save})
+        call = SimpleNamespace(id="c1", type="function", function=SimpleNamespace(name="memory", arguments=args))
+        rows: list = []
+        a._execute_tool_calls_sequential(SimpleNamespace(content="", tool_calls=[call]), rows, "t")
+        assert json.loads(rows[-1]["content"])["success"] is (len(save) < 100), rows
     if runtime == "chat":
         a._iters_since_skill += iters
         finalize_turn(
             a, final_response=final, api_call_count=1, interrupted=interrupted, failed=False,
             messages=[{"role": "assistant", "content": final or ""}], conversation_history=[],
             effective_task_id="t", turn_id="turn", user_message="u", original_user_message="u",
-            _should_review_memory=due,
             _turn_exit_reason=PRE_LLM_BLOCK_EXIT_REASON if vetoed else "text_response(1)",
         )
     else:
         turn = SimpleNamespace(tool_iterations=iters, final_text=final, interrupted=interrupted, error=None)
         codex_runtime._finish_codex_turn(a, turn, [{"role": "assistant", "content": final}],
-                                         original_user_message="u", should_review_memory=due,
-                                         final_response=final)
+                                         original_user_message="u", final_response=final)
 
 
 def _reviews(a, key):
@@ -107,30 +110,38 @@ def test_unscheduled_due_review_runs_once_on_next_completed_turn(runtime, kind, 
     a = _agent()
     if ending == "spawn_raises":
         a._spawn_raises = 1
+    # Where post_llm_call announced the review the cadence restarts on the due turn; else on the retry.
+    announced = runtime == "chat" and ending in ("spawn_raises", "pre_llm_vetoed")
     key = f"review_{'skills' if kind == 'skill' else 'memory'}"
     if kind == "skill":
         _turn(a, runtime, 12, **_ENDINGS[ending])  # due at 10
         _turn(a, runtime, 3)
         _turn(a, runtime, 3)
-        assert a._iters_since_skill == 3
+        assert a._iters_since_skill == (6 if announced else 3)
     else:
         _turn(a, runtime)
         _turn(a, runtime)
         _turn(a, runtime, **_ENDINGS[ending])  # due on the 3rd user turn
         _turn(a, runtime)
         _turn(a, runtime)
-        assert a._turns_since_memory == 1
+        assert a._turns_since_memory == (2 if announced else 1)
     assert _reviews(a, key) == 1
 
 
-@pytest.mark.parametrize("runtime", ["chat", "codex"])
-def test_no_duplicate_review_and_skip_agents_never_fork(runtime):
-    # The model saved memory itself on the due turn: no background memory review on top.
-    a = _agent()
-    for n in range(4):
-        _turn(a, runtime, memory_tool=(n == 2))
-    assert _reviews(a, "review_memory") == 0
+@pytest.mark.parametrize("save, reviews", [("likes tea", 0), ("x" * 200, 1)])
+def test_only_a_memory_save_that_landed_replaces_the_due_review(save, reviews):
+    from tools.memory_tool import MemoryStore
 
+    a = _agent()
+    a._memory_store = MemoryStore(memory_char_limit=100, user_char_limit=100)
+    a._memory_store.load_from_disk()
+    for n in range(4):
+        _turn(a, "chat", save=save if n == 2 else None)
+    assert _reviews(a, "review_memory") == reviews
+
+
+@pytest.mark.parametrize("runtime", ["chat", "codex"])
+def test_skip_agents_never_fork(runtime):
     # skip_background_review (cron): nothing forks on either runtime, and the counters keep the
     # plain every-interval cadence instead of growing past the trigger.
     a = _agent(skip=True)

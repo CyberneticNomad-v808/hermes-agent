@@ -159,6 +159,6 @@ def test_only_the_spoken_reply_note_rides_the_codex_turn_input(monkeypatch):
     for context, spoken in turns:
         state = SimpleNamespace(user_message="hi", original_user_message="hi", _plugin_user_context=context,
                                 _spoken_reply_note=spoken, messages=[], effective_task_id="t",
-                                _should_review_memory=False, turn_id=1)
+                                turn_id=1)
         conversation_loop._codex_app_server_turn(agent, state)
     assert sent == [("hi\n\n[Voice: reply briefly]", "hi"), ("hi", "hi"), ("hi", "hi")]

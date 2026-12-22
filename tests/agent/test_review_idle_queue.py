@@ -107,6 +107,37 @@ def test_enqueue_coalesces_per_session_newest_wins_oldest_age():
     assert item.enqueued_at == 100.0
 
 
+def test_coalesced_reviews_keep_every_scope_and_the_newest_snapshot(monkeypatch):
+    """A retried skill review must not turn an already queued memory review into a skill-only one."""
+    monkeypatch.setattr("agent.background_review.load_background_review_settings", lambda: (True, {}))
+    q, clock = _make_queue()
+    agent = _FakeAgent()
+
+    def _enqueue(snapshot, *, memory=False, skills=False, **extra):
+        q.enqueue(agent, "s1", {"messages_snapshot": [snapshot], "review_memory": memory,
+                                "review_skills": skills, "task_cfg": {}, **extra})
+
+    def _dispatched():
+        clock["t"] += defer_max_age_s(None) + 1
+        q._dispatch(q._pop_dispatchable())
+        kw = agent.spawned.pop()
+        return kw["messages_snapshot"], kw["review_memory"], kw["review_skills"]
+
+    _enqueue("old", memory=True)
+    _enqueue("new", skills=True)
+    assert _dispatched() == (["new"], True, True)
+
+    # A preempted review returns with the snapshot it started from: older than one queued since.
+    _enqueue("new", skills=True)
+    _enqueue("old", memory=True, _requeue_attempts=1)
+    assert _dispatched() == (["new"], True, True)
+
+    # A plugin's queued fork is not a review scope: it is replaced, not merged.
+    q.enqueue(agent, "s1", {"task_cfg": {}, "review_memory": True}, dispatch=lambda: None)
+    _enqueue("new", skills=True)
+    assert _dispatched() == (["new"], False, True)
+
+
 def test_dispatch_waits_for_sustained_quiet():
     q, clock = _make_queue()
     agent = _FakeAgent()

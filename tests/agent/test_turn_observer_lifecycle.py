@@ -49,7 +49,7 @@ _FINALIZED_TURN = {
     "final_response": "done", "api_call_count": 1, "interrupted": False, "failed": False,
     "messages": [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "done"}],
     "conversation_history": [], "effective_task_id": "task", "turn_id": "turn",
-    "user_message": "hi", "original_user_message": "hi", "_should_review_memory": False,
+    "user_message": "hi", "original_user_message": "hi",
     "_turn_exit_reason": "text_response(stop)",
 }
 

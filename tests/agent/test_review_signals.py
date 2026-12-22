@@ -41,6 +41,10 @@ def _install_recorder(rows: Path, *, mutate: bool = False) -> None:
         "    def _record(review_signals=None, **_):\n"
         "        with ROWS.open('a') as fh:\n"
         "            fh.write(json.dumps(dict(review_signals)) + '\\n')\n"
+        "    def _veto(user_message=None, **_):\n"
+        "        if user_message == 'deny':\n"
+        "            return {'action': 'block', 'message': 'vetoed'}\n"
+        "    ctx.register_hook('pre_llm_call', _veto)\n"
         + ("    ctx.register_hook('post_llm_call', _vandal)\n" if mutate else "")
         + "    ctx.register_hook('post_llm_call', _record)\n",
         encoding="utf-8",
@@ -61,9 +65,10 @@ def _reply(text=None, tool=None):
         finish_reason="tool_calls" if calls else "stop")], model="test/model", usage=None)
 
 
-def _run_turns(monkeypatch, scripts, *, skip_background_review=False):
-    """Run one turn per entry of ``scripts`` (a list of replies each); return the
-    ``_spawn_background_review`` calls, one entry (or None) per turn."""
+def _run_turns(monkeypatch, scripts, *, skip_background_review=False, spawn_fails=()):
+    """Run one turn per entry of ``scripts`` (a list of replies each; the plugin vetoes an empty
+    one); return the ``_spawn_background_review`` calls, one entry (or None) per turn. The spawn
+    raises on the turns in ``spawn_fails``."""
     from run_agent import AIAgent
 
     replies = [reply for turn in scripts for reply in turn]
@@ -84,12 +89,18 @@ def _run_turns(monkeypatch, scripts, *, skip_background_review=False):
         agent._memory_nudge_interval = 2
         agent._skill_nudge_interval = 2
         agent.skip_background_review = skip_background_review
-        agent._spawn_background_review = lambda **kw: spawns.append(kw)
+
+        def _spawn(**kw):
+            if n in spawn_fails:
+                raise RuntimeError("no thread")
+            spawns.append(kw)
+
+        agent._spawn_background_review = _spawn
         history: list = []
         per_turn = []
-        for n, _turn in enumerate(scripts):
+        for n, script in enumerate(scripts):
             before = len(spawns)
-            result = agent.run_conversation(f"turn {n}", conversation_history=history)
+            result = agent.run_conversation(f"turn {n}" if script else "deny", conversation_history=history)
             history = result["messages"]
             per_turn.append(spawns[before] if len(spawns) > before else None)
     assert replies == []
@@ -126,6 +137,23 @@ def test_review_signals_track_the_review_decision_across_turns(monkeypatch):
     # the review fired.
     assert [r["tool_iterations_since_skill_review"] for r in rows] == [1, 4, 1, 2]
     assert [r["skill_review_due"] for r in rows] == [False, True, False, True]
+
+
+@pytest.mark.parametrize("scripts, spawn_fails, retried_on", [
+    # Vetoed on the due turn (the 2nd): the review runs on the 3rd, whose own flags stay down.
+    ([[_reply("a")], [], [_reply("b")], [_reply("c")]], (), 2),
+    # The spawn fails twice: retried every turn without raising the flag again.
+    ([[_reply(t)] for t in "abcd"], (1, 2), 3),
+])
+def test_a_retried_review_is_not_announced_twice(monkeypatch, scripts, spawn_fails, retried_on):
+    rows_path = Path(os.environ["HERMES_HOME"]) / "signals.jsonl"
+    _install_recorder(rows_path)
+    spawns = _run_turns(monkeypatch, scripts, spawn_fails=spawn_fails)
+    rows = _rows(rows_path)
+    assert [r["memory_review_due"] for r in rows] == [False, True, False, True]
+    assert [r["user_turns_since_memory_review"] for r in rows] == [1, 0, 1, 0]
+    assert spawns[:retried_on] == [None] * retried_on
+    assert spawns[retried_on]["review_memory"] is True
 
 
 def test_review_signals_report_a_suppressed_review(monkeypatch):

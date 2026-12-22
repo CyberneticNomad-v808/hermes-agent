@@ -55,7 +55,6 @@ def _make_loop_state(**overrides: object):
         "conversation_history": [],
         "effective_task_id": "t1",
         "turn_id": "turn-1",
-        "_should_review_memory": False,
         "_plugin_user_context": None,
         "_ext_prefetch_cache": None,
         "_spoken_reply_note": None,

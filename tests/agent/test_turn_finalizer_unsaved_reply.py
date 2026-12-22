@@ -17,7 +17,7 @@ def test_a_closing_flush_that_wrote_nothing_marks_the_reply_unsaved(monkeypatch,
     result = finalize_turn(
         agent, final_response="pong", api_call_count=1, interrupted=False, failed=False,
         messages=[{"role": "user", "content": "ping"}], conversation_history=[], effective_task_id="task",
-        turn_id="turn", user_message="ping", original_user_message="ping", _should_review_memory=False,
+        turn_id="turn", user_message="ping", original_user_message="ping",
         _turn_exit_reason="text_response(stop)",
     )
 

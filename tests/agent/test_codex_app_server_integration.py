@@ -18,6 +18,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 import run_agent
+from agent import turn_finalizer
 from agent.transports.codex_app_server_session import CodexAppServerSession, TurnResult
 
 
@@ -681,7 +682,8 @@ class TestQuotaFailureFallsOverToConfiguredFallback:
     configured ``fallback_providers`` entry instead of failing outright (#71633). The fallback is a
     local fake OpenAI-compatible server so the real classify -> activate -> retry path runs."""
 
-    def test_usage_limit_turn_completes_on_fallback_provider(self, monkeypatch):
+    @pytest.mark.parametrize("partial, skip_review", [("half an ans", False), ("", True)])
+    def test_usage_limit_turn_completes_on_fallback_provider(self, monkeypatch, partial, skip_review):
         import json
         import threading
         from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -709,7 +711,7 @@ class TestQuotaFailureFallsOverToConfiguredFallback:
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         try:
             def limit_turn(self, user_input, **kwargs):
-                return TurnResult(final_text="", projected_messages=[], tool_iterations=0, interrupted=False,
+                return TurnResult(final_text=partial, projected_messages=[], tool_iterations=0, interrupted=False,
                                   error="turn ended status=failed: You've hit your usage limit.",
                                   turn_id="t1", thread_id="th1", should_retire=True)
 
@@ -718,8 +720,15 @@ class TestQuotaFailureFallsOverToConfiguredFallback:
             agent = _make_codex_agent(fallback_model=[{
                 "provider": "custom", "model": "fake-fb", "api_key": "fb-key",
                 "base_url": f"http://127.0.0.1:{srv.server_port}/v1",
-            }])
-            with patch.object(agent, "_spawn_background_review", return_value=None):
+            }], skip_background_review=skip_review)
+            # A memory review is due this turn: it belongs to the fallback's finished reply.
+            agent._memory_store, agent._memory_nudge_interval = object(), 1
+            agent.valid_tool_names = {*agent.valid_tool_names, "memory"}
+            published = []
+            output_hooks = turn_finalizer._apply_output_hooks
+            monkeypatch.setattr(turn_finalizer, "_apply_output_hooks", lambda *a, **kw: (
+                published.append(kw["memory_review_due"]), output_hooks(*a, **kw))[1])
+            with patch.object(agent, "_spawn_background_review", return_value=None) as spawn:
                 result = agent.run_conversation("hello")
         finally:
             srv.shutdown()
@@ -729,6 +738,9 @@ class TestQuotaFailureFallsOverToConfiguredFallback:
         assert result["completed"] is True
         assert "/v1/chat/completions" in calls
         assert agent.api_mode != "codex_app_server"
+        assert published == [True]
+        reviewed = [call.kwargs["messages_snapshot"][-1]["content"] for call in spawn.call_args_list]
+        assert reviewed == ([] if skip_review else ["fallback answered"])
 
 
 class TestSessionRetirementOnRunAgent:

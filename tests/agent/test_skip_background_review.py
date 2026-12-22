@@ -74,7 +74,6 @@ def _run_finalize(agent: AIAgent) -> None:
         turn_id="test-turn",
         user_message="test",
         original_user_message="test",
-        _should_review_memory=True,
         _turn_exit_reason="text_response(1)",
     )
 
@@ -134,7 +133,6 @@ def test_persistence_failure_error_fallback_is_pinned_and_leaves_final_response_
         turn_id="test-turn",
         user_message="hi",
         original_user_message="hi",
-        _should_review_memory=True,
         _turn_exit_reason="session_persistence_failed",
     )
     assert f"`hermes {selector}doctor`" in result["error"]

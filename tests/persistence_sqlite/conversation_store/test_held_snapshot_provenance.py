@@ -26,7 +26,7 @@ def _load(db, rows):
     create_session(db, "sid", source="test")
     for row in rows:
         append_message(db, "sid", **row)
-    return get_messages_as_conversation(db, "sid", include_row_ids=False)
+    return get_messages_as_conversation(db, "sid", repair_alternation=True)  # the gateway and worker load
 
 
 def _commit(db, store, held, replacement, tail_count, watermark=None):
@@ -73,12 +73,22 @@ def test_rerendered_dict_of_an_unchanged_row_summarizes_that_row(backend, scope_
     assert [row["content"] for row in live] == ["S", held[-1]["content"]]
 
 
+def test_row_edited_after_the_load_stays_live(backend, scope_a):
+    store = backend.open(scope_a)
+    db = store.holder()
+    held = _stamp_prompts(_load(db, RERENDERS["gateway_timestamps"][0]))
+    db._conn.execute("UPDATE messages SET content = 'old prompt, edited' WHERE message_uid = ?", (held[0]["message_uid"],))
+    db._conn.commit()
+    live = _commit(db, store, held, [{"role": "user", "content": "S"}, _fresh_compaction_message_copy(held[-1])], 1)
+    assert sorted(row["content"] for row in live) == ["S", "old prompt, edited", "recent reply"]
+
+
 def test_compaction_over_history_another_compaction_summarized_declines(backend, scope_a):
     store = backend.open(scope_a)
     db = store.holder()
     rows = [{"role": role, "content": str(n)} for n, role in enumerate(["user", "assistant"] * 3)]
     worker_a = _load(db, rows)
-    worker_b = get_messages_as_conversation(db, "sid", include_row_ids=False)
+    worker_b = get_messages_as_conversation(db, "sid", repair_alternation=True)
     _commit(db, store, worker_a, [{"role": "user", "content": "A"},
                                    *map(_fresh_compaction_message_copy, worker_a[-2:])], 2)
     with pytest.raises(HeldRowRewrittenError):

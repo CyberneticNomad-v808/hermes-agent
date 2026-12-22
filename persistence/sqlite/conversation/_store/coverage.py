@@ -382,12 +382,22 @@ def _held_row_matches(
 
     A row is a candidate only if it is active at or below the watermark (all the compressor saw)
     and its stored uid does not contradict the dict's. The uid wins first: the one live row it names
-    is the dict's when it still holds the dict's payload or another dict already claimed it, and
-    names nothing when it changed after the load (it stays live, with the edit); a uid that only
-    names rows that left active history names nothing either. Otherwise equal text decides, with
-    rows another dict already claimed taken out only to break a tie, so a fresh uid never claims a
-    different occurrence, and a duplicate of a claimed dict is a no-op rather than an abandoned proof.
+    is the dict's when it still holds the dict's payload or another dict already claimed it. When the
+    payloads differ, the row snapshot the load stamped decides: an unchanged row was only re-rendered
+    in memory (gateway timestamps, a pruned tool result), so it is the dict's; a changed row was edited
+    after the load and names nothing (it stays live, with the edit), as does a dict without a snapshot,
+    which cannot tell the two apart. A uid that only names rows that left active history names
+    nothing, unless another compaction summarized them after the load: then this held history is stale
+    and the commit declines (:class:`HeldRowRewrittenError`) instead of publishing a second summary.
+    Otherwise equal text decides, and only for a dict that came from storage (persist marker or snapshot,
+    which must then equal the row's): an unpersisted turn's text names no stored row, though repeated
+    open text still abandons the proof as ambiguous. Rows another dict
+    already claimed are taken out only to break a tie, so a fresh uid never claims a different
+    occurrence, and a duplicate of a claimed dict is a no-op rather than an abandoned proof.
     """
+    from persistence.sqlite.conversation._store.transcript_repair import transcript_row_snapshot
+
+    snapshot = message.get(DB_ROW_SNAPSHOT) if isinstance(message.get(DB_ROW_SNAPSHOT), str) else None
     uid = message_uid_or_none(message)
     if uid:
         named = conn.execute("SELECT * FROM messages WHERE session_id = ? AND message_uid = ?",
@@ -395,16 +405,30 @@ def _held_row_matches(
         live = [row for row in named if row["active"] and (watermark is None or row["id"] <= watermark)]
         if len(live) == 1:
             row_id = int(live[0]["id"])
-            return [row_id] if row_id in claimed or _same_payload(live[0], message) else []
+            if row_id in claimed or _same_payload(live[0], message):
+                return [row_id]
+            if snapshot is not None:
+                return [row_id] if snapshot == transcript_row_snapshot(live[0]) else []
+            return []
         if not live and any(not row["active"] for row in named):
+            if (persisted or snapshot is not None) and any(not row["active"] and row["compacted"] for row in named):
+                from persistence.sqlite._state.errors import HeldRowRewrittenError
+                raise HeldRowRewrittenError(
+                    f"held history of session {session_id} was summarized by another compaction before the commit")
             return []
     text = [row_id for row_id in _matching_active_ids(holder, conn, session_id, message)
             if watermark is None or row_id <= watermark]
+    if snapshot is not None and text:
+        text = [int(row["id"]) for row in conn.execute(
+            f"SELECT * FROM messages WHERE id IN ({_placeholders(text)})", text)
+            if transcript_row_snapshot(row) == snapshot]
     uids = {int(row["id"]): row[MESSAGE_UID] for row in conn.execute(
         f"SELECT id, message_uid FROM messages WHERE id IN ({_placeholders(text)})", text)} if uid and text else {}
     open_rows = [row_id for row_id in text if row_id not in claimed and uids.get(row_id) in (None, "", uid)]
     if len(open_rows) > 1:
         return None
+    if not persisted and snapshot is None:
+        return []
     if open_rows or claimed.intersection(text):
         return open_rows
     return None if persisted else []

@@ -497,14 +497,17 @@ def _profile_signature_from(signature: Optional[tuple]) -> Optional[tuple]:
     return (global_roots, signature[1], signature[2])
 
 
-def scan_skill_commands(*, reuse_parses: bool = False) -> dict[str, dict[str, Any]]:
+def scan_skill_commands(*, reuse_parses: bool = False, publish: bool = True) -> dict[str, dict[str, Any]]:
     """Scan skill dirs and return {"/skill-name": {name, description, skill_md_path, skill_dir}}.
     Builds a local map and publishes once at the end: writing straight into the
     global exposed partial results to overlapping scans, which then logged
     bogus "already claimed" collisions against their own incumbents.
 
     ``reuse_parses``: only an offer gate moved, so re-select from the parsed files; otherwise a call on
-    an already-fresh scope is an explicit rescan and reads every file again."""
+    an already-fresh scope is an explicit rescan and reads every file again.
+
+    ``publish=False`` only finds out whether the scan would work (:func:`watch_scan_failures` tells): the
+    change watcher has no platform of its own, so a map it published would be one no client asked for."""
     if not can_read_skills():
         return {}
     platform, home, project = (
@@ -538,7 +541,10 @@ def scan_skill_commands(*, reuse_parses: bool = False) -> dict[str, dict[str, An
         # project > local > create_dir > external precedence (live profile dir, #67277) and leaves
         # same-tier duplicates to their exact paths (`/skill a/one`), so a bare slug never guesses.
         # Hidden rows too: the catalog caches its own gate verdicts, while this scan asks them live.
-        for entry in _skill_catalog(include_hidden=True, strict=True):
+        listed = _skill_catalog(include_hidden=True, strict=True)
+        if not publish:
+            disabled = {entry["name"] for entry in listed}  # files are read, no command is built or collision logged
+        for entry in listed:
             if entry["status"] != "unique":
                 continue
             path, path_str = Path(entry["path"]), str(entry["path"])
@@ -558,6 +564,8 @@ def scan_skill_commands(*, reuse_parses: bool = False) -> dict[str, dict[str, An
     except Exception:
         logger.debug("Skill command scan failed", exc_info=True)
         _note_scan_failure("scan")
+    if not publish:
+        return {}
     # Publish the scanned map atomically: a reader must see a consistent
     # (key, map) pair. Only the publish/lookup pair is locked; the scan above
     # (file I/O, deferred imports) stays outside it (#14536, #74574).

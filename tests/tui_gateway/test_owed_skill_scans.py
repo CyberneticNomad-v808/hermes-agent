@@ -155,3 +155,38 @@ def test_one_scope_that_recovers_among_many_failing_ones_is_announced(rig, monke
     # A client answered from a failure after that notice is news again when its own scope recovers.
     rig.broken.discard(homes[3])
     assert sum(rig.poll() for _ in range(8)) == 1
+
+
+def test_a_good_listing_does_not_settle_a_menu_whose_own_file_read_fails(rig, monkeypatch, caplog):
+    """The menu reads each file again after the listing, which may come from a cache."""
+    home, = rig.add(1)
+    rig.broken.clear()
+    (home / "skills" / "help").mkdir()  # taken by a built-in: a real scan logs it
+    (home / "skills" / "help" / "SKILL.md").write_text("---\nname: help\ndescription: d\n---\nb\n", encoding="utf-8")
+    token = set_hermes_home_override(str(home))
+    try:
+        assert len(st._skill_catalog(include_hidden=True)) == 2  # warm listing
+    finally:
+        reset_hermes_home_override(token)
+    read, refused = Path.read_text, [True]
+
+    def read_text(path, *args, **kwargs):
+        if refused[0] and path.parent.name == "own":
+            raise OSError(errno.EMFILE, "Too many open files")
+        return read(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", read_text)
+    rig.fetch(home)
+    assert not rig.menus[home]
+    published = {name: dict(getattr(sc, name)) for name in (
+        "_skill_commands_by_key", "_skill_commands_sig_by_key", "_unserved_scopes", "_profile_skill_commands_by_key")}
+    caplog.clear()
+    assert [rig.poll() for _ in range(4)] == [0, 0, 0, 0]
+
+    refused[0] = False
+    assert rig.poll() == 1
+    assert {name: getattr(sc, name) for name in published} == published  # the watcher asked; it is no client
+    assert not any("collides" in record.getMessage() for record in caplog.records)
+    rig.fetch(home)
+    assert rig.menus[home]
+    assert [rig.poll() for _ in range(3)] == [0, 0, 0]

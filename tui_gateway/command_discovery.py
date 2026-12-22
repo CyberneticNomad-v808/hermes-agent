@@ -320,7 +320,9 @@ def _next_turn_locked() -> int:
 
 
 def _scan_owed(scopes: list[tuple]) -> dict[tuple, bool]:
-    """``{scope: readable}`` for as many *scopes*, in order, as start within the budget; always the first."""
+    """``{scope: readable}`` for as many *scopes*, in order, as start within the budget; always the first.
+    Readable means the menu's own scan works: it reads each file again after the (cached) skill listing."""
+    from agent import skill_commands
     from agent.runtime_cwd import reset_session_cwd, set_session_cwd
     from hermes_constants import reset_hermes_home_override, set_hermes_home_override
     from tools import skills_tool
@@ -333,8 +335,9 @@ def _scan_owed(scopes: list[tuple]) -> dict[tuple, bool]:
             home_token = set_hermes_home_override(home)
             cwd_token = set_session_cwd(project or os.path.sep)
             try:
-                skills_tool._skill_catalog(include_hidden=True, strict=True)
-                scanned[home, project] = True
+                with skill_commands.watch_scan_failures() as failures:
+                    skill_commands.scan_skill_commands(reuse_parses=True, publish=False)
+                scanned[home, project] = not failures
             except Exception:  # health: allow BLE001 -- still unreadable: asked again when its turn comes round
                 logger.debug("skill scan still failing", exc_info=True)
                 scanned[home, project] = False

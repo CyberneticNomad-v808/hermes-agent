@@ -795,7 +795,7 @@ def _archive_named_rows(
     covered_set.update(carried_ids)
     unseen = [row_id for row_id in active_ids if row_id not in covered_set]
     covered_active = [row_id for row_id in active_ids if row_id in covered_set]
-    clone_ids, rewind_ids = _named_row_plan(
+    clone_ids, rewind_ids, pivot_superseded = _named_row_plan(
         holder, conn, session_id, compacted_messages, unseen, covered_active, carried_ids, tail_count, merged_away)
     last_summarised_ts = _max_active_timestamp(conn, session_id, rewind_ids)
     _carry_uid_timestamps(holder, conn, session_id, compacted_messages, exclude_ids=clone_ids, replacements=replacements)
@@ -807,8 +807,14 @@ def _archive_named_rows(
             [session_id, *rewind_ids])
     conn.execute(_ARCHIVE_ACTIVE_SQL, (session_id,))
     _stamp_compaction_summary_timestamps(compacted_messages, last_summarised_ts, _min_timestamp(conn, clone_ids))
+    newest_before = conn.execute("SELECT COALESCE(MAX(id), 0) FROM messages").fetchone()[0] if pivot_superseded else 0
     inserted, tool_calls_total = _insert_message_rows(
         holder, conn, session_id, compacted_messages, originals=originals)
+    if pivot_superseded:
+        # The unseen switch, cloned below, replaces the carried marker exactly as a switch after the commit would.
+        inserted -= conn.execute(
+            "UPDATE messages SET active = 0 WHERE session_id = ? AND id > ? AND display_kind = 'model_switch' AND active = 1",
+            (session_id, newest_before)).rowcount
     if clone_ids:
         _ids, unseen_tool_calls = _tail_rows_after_watermark(holder,
             conn,

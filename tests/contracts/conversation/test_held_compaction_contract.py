@@ -172,18 +172,17 @@ def test_a_re_rendered_tail_copy_rewinds_the_unchanged_row_its_snapshot_names(ba
     assert (states[q1.id], states[a1.id]) == (RowVisibility.COMPACTION_ARCHIVED, RowVisibility.COMPACTION_ARCHIVED)
 
 
-def test_a_named_proof_never_clones_a_second_model_switch(backend, scope_a):
+def test_a_named_proof_publishes_only_the_unseen_model_switch(backend, scope_a):
     repo = backend.open(scope_a).messages
     orig = _seed(repo, _msg("Q", 1), _msg("A", 2, "assistant"))
     watermark = repo.active_watermark(SESSION)
-    repo.append(SESSION, _msg("pivot", 3, display_kind="model_switch"))
-    before = _live(repo)
-    # The pivot row is unseen and the replacement carries an unstamped pivot: cloning would publish two.
-    with pytest.raises(HeldRowRewritten) as refused:
-        repo.compact(SESSION, [_msg("S", 4, "assistant"), _msg("pivot", 3, display_kind="model_switch")],
-                     watermark=watermark, coverage=HeldCoverage(covered_ids=tuple(o.id for o in orig)), carried_tail_count=1)
-    assert refused.value.session_id == SESSION
-    assert _live(repo) == before
+    repo.append(SESSION, _msg("new pivot", 3, display_kind="model_switch"))  # another surface switched models
+    # The replacement carries this surface's older, unstamped pivot. The unseen switch lands after the replacement
+    # and supersedes it, as a switch after the commit would: one pivot, the newer, and no refusal to retry forever.
+    repo.compact(SESSION, [_msg("S", 4, "assistant"), _msg("old pivot", 3, display_kind="model_switch")],
+                 watermark=watermark, coverage=HeldCoverage(covered_ids=tuple(o.id for o in orig)), carried_tail_count=1)
+    assert _live(repo) == [("assistant", "S"), ("user", "new pivot")]
+    assert (totals(backend, scope_a, SESSION)).message_count == 2
 
 
 def test_compaction_returns_the_ids_its_replacement_rows_received(backend, scope_a):

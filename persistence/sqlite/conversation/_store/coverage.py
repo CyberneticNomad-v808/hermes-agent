@@ -620,18 +620,19 @@ def _uncounted_merged_rows(tail: list[dict[str, Any]]) -> int:
 def _named_row_plan(
     holder: StoreHolder, conn, session_id: str, compacted_messages: list[dict[str, Any]], unseen: list[int],
     covered_active: list[int], carried_ids: list[int], tail_count: int, merged_away: set[int],
-) -> tuple[list[int], list[int]]:
-    """Return the unseen rows to clone and the original rows superseded by those copies or the retained tail."""
+) -> tuple[list[int], list[int], bool]:
+    """Return the unseen rows to clone, the original rows superseded by those copies or the retained tail, and
+    whether an unseen model switch supersedes the carried one."""
     # An unseen row the compacted set already carries is superseded by that copy, not cloned (#137197).
     carried_unseen, weak_claims = _carried_tail_ids(holder, conn, unseen, compacted_messages)
     clone_ids = [row_id for row_id in unseen if row_id not in carried_unseen]
-    # A model switch is a singleton, not another user turn. Legacy clients can carry it without
-    # a row stamp. Never publish two pivots or infer ownership of the other surface's pivot by text.
-    if clone_ids and any(m.get("display_kind") == "model_switch" for m in compacted_messages):
-        if conn.execute(f"SELECT 1 FROM messages WHERE id IN ({_placeholders(clone_ids)}) "
-                        "AND display_kind = 'model_switch' LIMIT 1", clone_ids).fetchone():
-            from persistence.sqlite._state.errors import HeldRowRewrittenError
-            raise HeldRowRewrittenError(f"a model switch in session {session_id} cannot be reconciled")
+    # A model switch is a singleton, not another user turn: each switch deactivates the markers before it
+    # (deactivate_messages_by_display_kind). Legacy clients carry it without a row stamp, so ownership is never
+    # inferred by text: the unseen switch is ordered after the compacted set, as if it landed after this commit,
+    # and supersedes the carried one the same way. Refusing instead would fail every retry of the same history.
+    pivot_superseded = bool(clone_ids) and any(m.get("display_kind") == "model_switch" for m in compacted_messages) and bool(
+        conn.execute(f"SELECT 1 FROM messages WHERE id IN ({_placeholders(clone_ids)}) "
+                     "AND display_kind = 'model_switch' LIMIT 1", clone_ids).fetchone())
     tail = _carried_tail_window(conn, session_id, compacted_messages, tail_count)
     carrying = set(carried_unseen.values())
     rewind_ids = list(carried_ids)
@@ -641,7 +642,7 @@ def _named_row_plan(
     # A weak claim (a rewritten carry naming the row) is archived as compacted history, never rewound out of display.
     rewind_ids += [row_id for row_id in unseen if row_id not in weak_claims]
     rewind_ids = list(dict.fromkeys(rewind_ids))
-    return clone_ids, rewind_ids
+    return clone_ids, rewind_ids, pivot_superseded
 
 
 def _carried_tail_window(conn, session_id: str, compacted_messages: list[dict[str, Any]], tail_count: int) -> list[int]:

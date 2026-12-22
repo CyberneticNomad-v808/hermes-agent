@@ -97,6 +97,17 @@ def test_compaction_over_history_another_compaction_summarized_declines(backend,
     assert [row["content"] for row in get_messages(db, "sid")] == ["A", "4", "5"]
 
 
+def test_unresolved_model_switch_does_not_publish_two_pivots(backend, scope_a):
+    store = backend.open(scope_a)
+    db = store.holder()
+    held = _load(db, [{"role": "user", "content": "Q"}, {"role": "assistant", "content": "A"}])
+    marker = {"role": "user", "content": "pivot", "display_kind": "model_switch"}
+    append_message(db, "sid", **marker)
+    with pytest.raises(HeldRowRewrittenError):
+        _commit(db, store, [*held, marker], [{"role": "user", "content": "S"}, marker], 1)
+    assert [row["content"] for row in get_messages(db, "sid")] == ["Q", "A", "pivot"]
+
+
 @pytest.mark.parametrize("stored_uid", ["fresh", "none", "null_stored"])
 def test_unpersisted_repeat_never_claims_a_concurrent_row(backend, scope_a, stored_uid):
     store = backend.open(scope_a)

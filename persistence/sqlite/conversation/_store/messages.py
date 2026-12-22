@@ -798,6 +798,13 @@ def _archive_named_rows(
     # An unseen row the compacted set already carries is superseded by that copy, not cloned (#137197).
     carried_unseen, weak_claims = _carried_tail_ids(holder, conn, unseen, compacted_messages)
     clone_ids = [row_id for row_id in unseen if row_id not in carried_unseen]
+    # A model switch is a singleton, not another user turn. Legacy clients can carry it without
+    # a row stamp. Never publish two pivots or infer ownership of the other surface's pivot by text.
+    if clone_ids and any(m.get("display_kind") == "model_switch" for m in compacted_messages):
+        if conn.execute(f"SELECT 1 FROM messages WHERE id IN ({_placeholders(clone_ids)}) "
+                        "AND display_kind = 'model_switch' LIMIT 1", clone_ids).fetchone():
+            from persistence.sqlite._state.errors import HeldRowRewrittenError
+            raise HeldRowRewrittenError(f"a model switch in session {session_id} cannot be reconciled")
     tail_below = tail_count - _carried_tail_slots(carried_unseen, len(compacted_messages), tail_count)
     rewind_ids = list(carried_ids)
     if tail_below > 0:

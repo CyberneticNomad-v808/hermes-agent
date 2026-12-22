@@ -654,8 +654,10 @@ def _relocate(src: Path, dest: Path, skill_name: str, action: str, **capture_kwa
         _toggle_suppressed_name(skill_name, add=archiving)
     set_state(skill_name, STATE_ARCHIVED if archiving else STATE_ACTIVE)
     with suppress(Exception):
-        if _ledger is not None:
-            _ledger.record_mutation(action, skill_name, before=_ledger_before or [], after_root=dest)
+        # Moving an existing package is never a creation. Without a preimage,
+        # undo would delete the destination without restoring the source.
+        if _ledger is not None and _ledger_before:
+            _ledger.record_mutation(action, skill_name, before=_ledger_before, after_root=dest)
     return True, f"{action}d to {dest}"
 
 

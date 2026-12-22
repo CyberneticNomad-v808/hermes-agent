@@ -17,6 +17,7 @@ import json
 import logging
 import os
 import re
+import stat
 import tarfile
 import time as _time
 import uuid
@@ -157,6 +158,26 @@ def read_blob(sha256: str) -> Optional[bytes]:
     return None
 
 
+def _snapshot_files(root: Path) -> list[Path]:
+    """A skipped subtree can make undo delete untouched files. Propagate scan errors."""
+    try:
+        mode = root.stat().st_mode
+    except FileNotFoundError:
+        return []
+    if not stat.S_ISDIR(mode):
+        return [root] if stat.S_ISREG(mode) else []
+    pending, files = [root], []
+    while pending:
+        with os.scandir(pending.pop()) as entries:
+            for entry in entries:
+                if entry.is_dir(follow_symlinks=False):
+                    if entry.name not in _SNAPSHOT_EXCLUDE_DIRS:
+                        pending.append(Path(entry.path))
+                elif entry.is_file():
+                    files.append(Path(entry.path))
+    return sorted(files)
+
+
 def snapshot_paths(root: Optional[Path], *, complete_package: bool = False) -> list[dict[str, str]]:
     """{path, sha256} for every file under *root*, each stored as a blob; [] when root is
     None/missing. Transient local artifacts (venvs, node_modules, caches, .git) are
@@ -166,11 +187,7 @@ def snapshot_paths(root: Optional[Path], *, complete_package: bool = False) -> l
     if root is None:
         return []
     root = Path(root)  # gone from disk -> []; the complete_package fill may still recover it
-    files = ([root] if root.is_file()
-             else sorted(p for p in root.rglob("*") if p.is_file()
-                         and not any(part in _SNAPSHOT_EXCLUDE_DIRS
-                                     for part in p.relative_to(root).parts[:-1]))
-             if root.is_dir() else [])
+    files = _snapshot_files(root)
     out = [{"path": str(f), "sha256": _store_blob(f.read_bytes())} for f in files]
     return fill_snapshot_from_curator_backup(root, out) if complete_package else out
 
@@ -522,6 +539,30 @@ def record_mutation(
         return None
 
 
+def prepare_entry(action, result, before, target, absorbed_into, session_id, file_path):
+    """Freeze the delta before the next op; publish only after commit."""
+    # Missing capture is not an empty package. An after-only undo would
+    # otherwise delete the entire skill, including untouched support files.
+    if before is None or (not before and action != "create"):
+        return None
+    try:
+        if not ledger_enabled():
+            return None
+        # Display names can change. Keep the original directory for edits.
+        post_dir = Path(result["skill_md"]).parent if action == "create" else (
+            target["path"] if target else None)
+        after = snapshot_paths(post_dir)
+        if not after and action not in ("remove_file", "delete"):
+            return None
+        evidence = ({"absorbed_into": absorbed_into, "archived": bool(result.get("_archived"))}
+                    if action == "delete" else {})
+        evidence.update({k: v for k, v in (("session_id", session_id), ("file_path", file_path)) if v})
+        return dict(before=before, after=after, evidence=evidence)
+    except Exception:
+        logger.warning("skill_ledger: post-capture failed; skipping undo entry", exc_info=True)
+        return None
+
+
 def capture_before(
     root: Optional[Path], *, complete_package: bool = False, skill: Optional[str] = None,
 ) -> Optional[list[dict[str, str]]]:
@@ -578,6 +619,10 @@ def rollback_entry(entry_id: str) -> tuple[bool, str]:
     entry = get_entry(entry_id)
     if entry is None:
         return False, f"no ledger entry with id '{entry_id}'"
+    # A move cannot be a creation or deletion. Reject one-sided legacy rows
+    # before backup enrichment can mask the missing observation.
+    if entry.get("action") in ("archive", "restore") and not (entry.get("before") and entry.get("after")):
+        return False, "refusing rollback: incomplete relocation history; no files changed"
     if path_err := _validate_entry_paths(entry):
         return False, f"refusing rollback: {path_err}"
     before = list(entry.get("before") or [])
@@ -601,8 +646,16 @@ def rollback_entry(entry_id: str) -> tuple[bool, str]:
     # Safety entry: CURRENT state of every touched path, so the rollback itself is undoable.
     touched = {str(i["path"]) for i in before + after if i.get("path")}
     try:
-        safety_before = [{"path": p, "sha256": _store_blob(Path(p).read_bytes())}
-                         for p in sorted(touched) if Path(p).is_file()]
+        safety_before = []
+        for p in sorted(touched):
+            # is_file() also returns False on permission and I/O failures.
+            try:
+                mode = Path(p).stat().st_mode
+            except FileNotFoundError:
+                continue
+            if not stat.S_ISREG(mode):
+                raise OSError(f"expected a regular file at {p}")
+            safety_before.append({"path": p, "sha256": _store_blob(Path(p).read_bytes())})
         safety_id = append_entry(
             "pre-rollback", entry.get("skill", "?"), before=safety_before, after=safety_before,
             evidence={"rollback_target": entry_id})
@@ -623,11 +676,15 @@ def rollback_entry(entry_id: str) -> tuple[bool, str]:
         p = str(item.get("path", ""))
         if p and p not in before_paths:
             try:
-                if Path(p).is_file():
-                    Path(p).unlink()
-                    removed += 1
+                if not stat.S_ISREG(Path(p).stat().st_mode):
+                    raise OSError(f"expected a regular file at {p}")
+                Path(p).unlink()
+                removed += 1
+            except FileNotFoundError:
+                continue
             except OSError as e:
-                logger.warning("skill_ledger: could not remove %s during rollback: %s", p, e)
+                return False, (f"Rollback incomplete: could not remove {p} ({e}). "
+                               f"Safety entry {safety_id} captured the pre-rollback state.")
     append_entry(
         "rollback", entry.get("skill", "?"), before=safety_before, after=before,
         evidence={"rollback_target": entry_id, "restored": restored, "removed": removed})

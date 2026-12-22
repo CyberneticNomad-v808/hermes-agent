@@ -245,6 +245,24 @@ def test_deleted_skill_recoverable_from_ledger(ledger_env):
     assert skill_md.read_bytes() == original
 
 
+def test_relocation_without_preimage_never_offers_after_only_undo(ledger_env, monkeypatch):
+    from tools import skill_ledger, skill_usage
+
+    assert _create()["success"]
+    root = ledger_env["skills"] / "my-skill"
+    note = root / "references" / "keep.md"
+    note.parent.mkdir(exist_ok=True)
+    note.write_text("keep")
+    prior = skill_ledger.list_entries("my-skill")
+    monkeypatch.setattr(skill_ledger, "capture_before", lambda *args, **kwargs: None)
+    for move in (skill_usage.archive_skill, skill_usage.restore_skill):
+        ok, message = move("my-skill")
+        assert ok, message
+        assert skill_ledger.list_entries("my-skill") == prior
+    assert (root / "SKILL.md").is_file()
+    assert note.read_text() == "keep"
+
+
 def test_archive_lands_in_ledger_with_curator_actor(ledger_env, monkeypatch):
     from tools import skill_ledger, skill_usage
 
@@ -286,6 +304,28 @@ def test_blob_dedupe_same_content_one_blob(ledger_env):
     assert len(blobs) == 1  # → one blob on disk
 
 
+def test_unreadable_subtree_never_becomes_a_partial_undo(ledger_env, monkeypatch):
+    from tools import skill_ledger
+
+    root = ledger_env["skills"] / "sample"
+    notes = root / "references"
+    notes.mkdir(parents=True)
+    (root / "SKILL.md").write_text("keep")
+    (notes / "note.md").write_text("also keep")
+    scan = os.scandir
+
+    def denied(path):
+        if path == notes or path == str(notes):
+            raise PermissionError("cannot list references")
+        return scan(path)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "scandir", denied)
+        assert skill_ledger.capture_before(root) is None
+    assert len(skill_ledger.capture_before(root)) == 2
+    assert skill_ledger.capture_before(root / "absent") == []
+
+
 def test_snapshot_paths_skips_transient_dirs(ledger_env):
     """Transient local artifacts (venv, node_modules, caches, .git) never reach
     the manifest or the blob store — sweeping them in grows the blob dir
@@ -324,6 +364,69 @@ def test_snapshot_paths_keeps_file_named_like_transient_dir(ledger_env):
     rel = {str(Path(i["path"]).relative_to(d)) for i in manifest}
     assert "venv" in rel
     assert "SKILL.md" in rel
+
+
+def test_rollback_aborts_when_current_file_stat_fails(ledger_env, monkeypatch):
+    from tools import skill_ledger
+
+    assert _create()["success"]
+    marker = ledger_env["skills"] / "my-skill" / "SKILL.md"
+    entry = skill_ledger.list_entries("my-skill")[0]
+    marker.write_text("later revision")
+    original = os.stat
+    failed = []
+
+    def transient(path, *args, **kwargs):
+        if path == marker and not failed:
+            failed.append(path)
+            raise PermissionError("cannot inspect current revision")
+        return original(path, *args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "stat", transient)
+        ok, msg = skill_ledger.rollback_entry(entry["id"])
+    assert failed and not ok and "safety capture failed" in msg
+    assert marker.read_text() == "later revision"
+    assert skill_ledger.list_entries("my-skill") == [entry]
+
+
+def test_rollback_reports_failed_removal_and_keeps_safety_copy(ledger_env, monkeypatch):
+    from tools import skill_ledger
+
+    assert _create()["success"]
+    marker = ledger_env["skills"] / "my-skill" / "SKILL.md"
+    entry = skill_ledger.list_entries("my-skill")[0]
+    current = marker.read_bytes()
+    original = Path.unlink
+
+    def denied(path, *args, **kwargs):
+        if path == marker:
+            raise PermissionError("cannot remove skill")
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", denied)
+    ok, message = skill_ledger.rollback_entry(entry["id"])
+    assert not ok and marker.read_bytes() == current
+    safety, prior = skill_ledger.list_entries("my-skill")
+    assert prior == entry and safety["action"] == "pre-rollback" and safety["id"] in message
+    assert skill_ledger.read_blob(safety["before"][0]["sha256"]) == current
+
+
+@pytest.mark.parametrize("action", ["archive", "restore"])
+@pytest.mark.parametrize("missing", ["before", "after"])
+def test_historical_move_requires_both_snapshots(ledger_env, action, missing):
+    from tools import skill_ledger
+
+    path = ledger_env["skills"] / "kept.md"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("keep")
+    snapshot = skill_ledger.snapshot_paths(path)
+    key = skill_ledger.append_entry(action, "sample", [] if missing == "before" else snapshot,
+                                    [] if missing == "after" else snapshot)
+    rows = skill_ledger.list_entries()
+    ok, message = skill_ledger.rollback_entry(key)
+    assert not ok and "incomplete relocation" in message
+    assert path.read_text() == "keep" and skill_ledger.list_entries() == rows
 
 
 def test_rollback_fails_closed_when_safety_capture_fails(ledger_env, monkeypatch):

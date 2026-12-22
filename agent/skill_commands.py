@@ -543,7 +543,11 @@ def scan_skill_commands(*, reuse_parses: bool = False) -> dict[str, dict[str, An
     # (key, map) pair. Only the publish/lookup pair is locked; the scan above
     # (file I/O, deferred imports) stays outside it (#14536, #74574).
     with _publish_lock:
-        if scan_ok and profile_sig is not None and (new_profile_entries or cached_profile is None):
+        if not scan_ok:
+            # No answer is not an empty answer: whatever was published stays, with its own signature and
+            # verdicts, so the next lookup scans again.
+            return _skill_commands_by_key.get(key, {})
+        if profile_sig is not None and (new_profile_entries or cached_profile is None):
             existing = _profile_skill_commands_by_key.get(profile_key)
             merged = dict(existing[1]) if (existing is not None and existing[0] == profile_sig) else {}
             merged.update(new_profile_entries)
@@ -635,6 +639,38 @@ def published_scope_baseline_differs(home: str, project: Optional[str], live: An
     return True
 
 
+def _published_offer_gates() -> dict[tuple[str, str], tuple[dict[str, Any], set[bool]]]:
+    """``{(home, spec): (gate frontmatter, verdicts)}`` over every published disk and plugin map."""
+    with _publish_lock:
+        published = [(key[1], gates) for key, gates in _skill_command_gates_by_key.items() if key in _skill_commands_by_key]
+        published += [(home, slot[2]) for home, slot in _plugin_skill_commands_by_home.items()]
+    found: dict[tuple[str, str], tuple[dict[str, Any], set[bool]]] = {}
+    for home, gates in published:
+        for spec_key, (spec, offered) in gates.items():
+            found.setdefault((home, spec_key), (spec, set()))[1].add(offered)
+    return found
+
+
+def published_offer_rows() -> tuple:
+    """``(home, spec, offered now)`` for every gate behind a published map: the part of the change
+    watcher's signature that moves when an app is installed or Kanban toggled, with no skill file changing."""
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+    rows = []
+    for (home, spec_key), (spec, _verdicts) in sorted(_published_offer_gates().items(), key=lambda item: item[0]):
+        token = set_hermes_home_override(home)
+        try:
+            rows.append((home, spec_key, _offered_now(spec)))
+        finally:
+            reset_hermes_home_override(token)
+    return tuple(rows)
+
+
+def published_offer_differs(home: str, spec_key: Optional[str], live: Any) -> bool:
+    """Whether a gate the watcher had not signed yet already moved since its map was published."""
+    found = _published_offer_gates().get((home, spec_key or ""))
+    return found is not None and live not in found[1]
+
+
 def published_scopes_signature() -> tuple:
     """Signature of every skill scope a session has resolved commands for, plus the ambient one.
 
@@ -715,9 +751,12 @@ def get_skill_commands() -> dict[str, dict[str, Any]]:
 # per-keystroke completion path (94 ms per Tab measured with 60 plugin skills), so it is reused
 # per profile home while its tag holds: the resolved Hermes home (plugin managers are home-keyed,
 # so profiles never share a registry) plus the registered qualified names (a plugin enable/disable/
-# install changes them), and while the offer-gate verdicts it was selected with still hold. Bounded by ``_MAX_CACHED_SCOPES`` (LRU) so switching profiles A->B->A
-# stays warm instead of thrashing a single slot. ``reload_skills()`` drops it explicitly.
-_plugin_skill_commands_by_home: dict[str, tuple[tuple, dict[str, dict[str, Any]], _OfferGates]] = {}
+# install changes them), and while the offer-gate verdicts it was selected with still hold; a flipped
+# verdict re-selects from the parses kept beside the map (``{qualified: (path, frontmatter)}``), so a file
+# briefly unreadable at that moment loses no command. Bounded by ``_MAX_CACHED_SCOPES`` (LRU) so switching
+# profiles A->B->A stays warm instead of thrashing a single slot. ``reload_skills()`` drops it explicitly.
+_PluginParses = dict[str, tuple[Path, dict[str, Any]]]
+_plugin_skill_commands_by_home: dict[str, tuple[tuple, dict[str, dict[str, Any]], _OfferGates, _PluginParses]] = {}
 _reload_generation = 0
 
 
@@ -761,11 +800,13 @@ def get_plugin_skill_commands() -> dict[str, dict[str, Any]]:
         slot = _plugin_skill_commands_by_home.get(home_key)
         is_fresh = slot is not None and slot[0] == tag
         if is_fresh:
-            cached, gates = slot[1], slot[2]
+            _tag, cached, gates, parses = slot
             _plugin_skill_commands_by_home.pop(home_key, None)
             _plugin_skill_commands_by_home[home_key] = slot
-    if not is_fresh or not _offer_gates_hold(gates):
-        cached = _scan_plugin_skill_commands(manager, metadata, tag)
+    if not is_fresh:
+        cached = _scan_plugin_skill_commands(manager, metadata, tag, {})
+    elif not _offer_gates_hold(gates):
+        cached = _scan_plugin_skill_commands(manager, metadata, tag, parses)
     disabled = get_disabled_skill_names()
     disabled_plugins = _get_disabled_plugins()
     if not disabled and not disabled_plugins:
@@ -777,23 +818,31 @@ def get_plugin_skill_commands() -> dict[str, dict[str, Any]]:
     }
 
 
-def _scan_plugin_skill_commands(manager, metadata: list, tag: tuple) -> dict[str, dict[str, Any]]:
-    """Build the plugin skill projection and publish it with its tag atomically."""
+def _scan_plugin_skill_commands(
+    manager, metadata: list, tag: tuple, known: _PluginParses,
+) -> dict[str, dict[str, Any]]:
+    """Build the plugin skill projection and publish it with its tag atomically; skills in *known* are
+    selected from that parse instead of being read again."""
     from tools.skills_tool import _parse_frontmatter, skill_matches_platform
 
     commands: dict[str, dict[str, Any]] = {}
     gates: _OfferGates = {}
+    parses: _PluginParses = {}
     for entry in metadata:
         qualified = str(entry.get("name") or "").strip()
         if ":" not in qualified:
             continue
-        skill_md = manager.find_plugin_skill(qualified)
-        if skill_md is None or not skill_md.is_file():
-            continue
-        try:
-            parsed, _ = _parse_frontmatter(skill_md.read_text(encoding="utf-8-sig", errors="replace"))
-        except OSError:
-            continue
+        if qualified in known:
+            skill_md, parsed = known[qualified]
+        else:
+            skill_md = manager.find_plugin_skill(qualified)
+            if skill_md is None or not skill_md.is_file():
+                continue
+            try:
+                parsed, _ = _parse_frontmatter(skill_md.read_text(encoding="utf-8-sig", errors="replace"))
+            except OSError:
+                continue
+        parses[qualified] = (skill_md, parsed)
         # Offer from the file we will actually load, not registration-time hints.
         if not (skill_matches_platform(parsed) and _skill_offered(parsed, gates)):
             continue
@@ -809,7 +858,7 @@ def _scan_plugin_skill_commands(manager, metadata: list, tag: tuple) -> dict[str
         }
     with _publish_lock:
         _plugin_skill_commands_by_home.pop(tag[0], None)
-        _plugin_skill_commands_by_home[tag[0]] = (tag, commands, gates)
+        _plugin_skill_commands_by_home[tag[0]] = (tag, commands, gates, parses)
         while len(_plugin_skill_commands_by_home) > _MAX_CACHED_SCOPES:
             _plugin_skill_commands_by_home.pop(next(iter(_plugin_skill_commands_by_home)), None)
     return commands

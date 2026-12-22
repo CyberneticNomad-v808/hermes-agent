@@ -290,6 +290,38 @@ def test_a_hung_up_connection_rereads_the_sessions_skills(monkeypatch):
     assert _catalog_reads(conn) == 2
 
 
+def test_skills_changed_drops_the_attached_clis_skill_list(monkeypatch):
+    """The gateway's ``skills.changed`` reaches the CLI through its real connection pump; a catalog that
+    was already in flight then is served once and read again, never kept."""
+    from hermes_cli import gateway_plugin_commands
+    from hermes_cli.gateway_connection import GatewayConnection
+    from tests.hermes_cli.test_gateway_connection_reconnect import Gateway
+    from tests.waiting import wait_until
+    real = GatewayConnection(connect=Gateway().dial)
+    real.start(5)
+    try:
+        def changed():
+            seen = real.skills_rev
+            real.loop.call_soon_threadsafe(real._live[0].events.put_nowait, {
+                "jsonrpc": "2.0", "method": "event", "params": {"type": "skills.changed", "payload": {}}})
+            wait_until(lambda: real.skills_rev != seen, timeout=5)
+            conn.skills_rev = real.skills_rev
+
+        conn = _Conn({})
+        conn.skills_rev, conn.extra = real.skills_rev, {"skills": ["/plain"]}
+        c = _cli(monkeypatch, conn)
+        assert set(gateway_plugin_commands.skills(c) or ()) == {"/plain"}
+        assert set(gateway_plugin_commands.skills(c) or ()) == {"/plain"} and _catalog_reads(conn) == 1
+        changed()
+        conn.after_catalog = changed  # the background rescan finishes while the stale reply travels
+        assert set(gateway_plugin_commands.skills(c) or ()) == {"/plain"}
+        conn.extra = {"skills": ["/plain", "/needs-app"]}
+        assert set(gateway_plugin_commands.skills(c) or ()) == {"/plain", "/needs-app"}
+        assert _catalog_reads(conn) == 3
+    finally:
+        real.close()
+
+
 def test_a_hung_up_connection_rereads_the_plugin_toolsets(monkeypatch):
     """/tools validation: the old gateway life's plugin toolsets are not served after it hung up."""
     from hermes_cli import gateway_plugin_commands

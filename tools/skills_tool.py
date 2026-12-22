@@ -394,6 +394,17 @@ def skill_search_dirs() -> tuple[list[tuple[int, Path]], Path]:
     return roots, active_skills_dir
 
 
+def _row_visible(frontmatter: dict[str, Any]) -> Optional[bool]:
+    """Offer-time verdict of one catalog row; None when a gate could not be read, which hides that row
+    only, never the whole catalog."""
+    try:
+        return bool(skill_matches_platform(frontmatter) and skill_matches_environment(frontmatter)
+                    and skill_matches_apps(frontmatter))
+    except Exception:  # health: allow BLE001 -- one unreadable gate must not blank every skill listing
+        logger.debug("Skill offer gate failed", exc_info=True)
+        return None
+
+
 def _skill_catalog(*, skip_disabled: bool = False, include_hidden: bool = False) -> list[dict[str, Any]]:
     """Every scanned skill resolved by ``agent.skill_utils.resolve_skill_catalog`` (status /
     load_name / tier / path), visible ones only unless *include_hidden*; cached per session.
@@ -456,14 +467,15 @@ def _skill_catalog(*, skip_disabled: bool = False, include_hidden: bool = False)
                 "name": name,
                 "description": description,
                 "category": _get_category_from_path(skill_md, roots=category_roots), "tier": tier, "root": scan_dir,
-                "path": skill_md, "visible": bool(skill_matches_platform(frontmatter)
-                                                  and skill_matches_environment(frontmatter)
-                                                  and skill_matches_apps(frontmatter))})
+                "path": skill_md, "visible": include_hidden or _row_visible(frontmatter)})
+    gate_unread = any(s["visible"] is None for s in scanned)
     skills = [s for s in resolve_skill_catalog(scanned)
-              if (s.pop("visible") or include_hidden) and not is_disabled_entry(s, disabled)]
+              if s.pop("visible") and not is_disabled_entry(s, disabled)]
     # Keyed by the signature computed BEFORE the scan: a write racing the scan changes the
-    # signature, so the next call re-scans instead of serving a torn result.
-    _SKILLS_CACHE[cache_key] = (signature, now, skills)
+    # signature, so the next call re-scans instead of serving a torn result. A row hidden because its
+    # gate could not be read is no verdict to keep: the next call asks again.
+    if not gate_unread:
+        _SKILLS_CACHE[cache_key] = (signature, now, skills)
     return [dict(s) for s in skills]
 
 

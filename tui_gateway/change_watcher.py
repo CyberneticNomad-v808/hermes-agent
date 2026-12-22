@@ -889,9 +889,11 @@ def _skills_sig():
     home and session repo, not only the launch one: ``agent.skill_commands.published_scopes_signature``):
     a skill installed or removed from another terminal (``hermes skills install``, a dropped SKILL.md,
     nested under a category) moves it, and attached clients refetch ``commands.catalog`` from this
-    gateway instead of rescanning disk."""
-    from agent.skill_commands import published_scopes_signature
-    return published_scopes_signature()
+    gateway instead of rescanning disk. Each scope's live offer verdicts ride along as rows of the same
+    shape, ``(home, gate, offered)``: an app installed or Kanban toggled changes the menu with no file
+    moving."""
+    from agent.skill_commands import published_offer_rows, published_scopes_signature
+    return (*published_scopes_signature(), *published_offer_rows())
 
 
 def _skills_changed_payload(before, after) -> dict | None:
@@ -923,8 +925,8 @@ def _new_scope_moved_since_publish(scope, sig) -> bool:
     a skill installed between a client's catalog fetch and the watcher's first sighting of that
     scope would otherwise be absorbed into the seed signature and never reach the client."""
     try:
-        from agent.skill_commands import published_scope_baseline_differs
-        return published_scope_baseline_differs(scope[0], scope[1], sig)
+        from agent.skill_commands import published_offer_differs, published_scope_baseline_differs
+        return published_scope_baseline_differs(scope[0], scope[1], sig) or published_offer_differs(scope[0], scope[1], sig)
     except Exception:  # health: allow BLE001 -- a failed baseline lookup degrades to the old seed-silently behavior
         return False
 

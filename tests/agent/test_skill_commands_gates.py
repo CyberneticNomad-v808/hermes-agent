@@ -1,4 +1,6 @@
 """Offer-time gates (``environments:`` / ``requires_apps:``) stay live behind the slash-command caches."""
+from pathlib import Path
+
 import pytest
 
 
@@ -78,3 +80,94 @@ def test_app_becoming_available_or_missing_reaches_both_command_maps(gated_home,
     for state in (False, True, False):
         ready[0] = state
         assert set(sc.get_interactive_skill_commands()) == PLAIN | (APP if state else set())
+
+
+def test_failed_rescan_keeps_the_commands_and_the_next_lookup_recovers(gated_home, monkeypatch):
+    """A scan that could not read the catalog (or a plugin's file) is no answer: it is never published."""
+    import agent.skill_commands as sc
+    import tools.skills_tool as st
+
+    real_catalog, broken = st._skill_catalog, [True]
+
+    def catalog(**kwargs):
+        if broken[0]:
+            raise OSError("skills directory briefly unreadable")
+        return real_catalog(**kwargs)
+
+    monkeypatch.setattr(st, "_skill_catalog", catalog)
+    assert sc.get_skill_commands() == {}  # the very first scan fails
+    broken[0] = False
+    assert set(sc.get_interactive_skill_commands()) == PLAIN
+
+    real_read = Path.read_text
+
+    def read_text(path, *args, **kwargs):
+        if broken[0] and path.name == "SKILL.md":
+            raise OSError("briefly unreadable")
+        return real_read(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", read_text)
+    broken[0] = True
+    gated_home(True)
+    assert "/plain" in sc.get_skill_commands()
+    assert "/demo:plain" in sc.get_plugin_skill_commands()
+    broken[0] = False
+    assert set(sc.get_interactive_skill_commands()) == PLAIN | BOARD
+
+
+def test_one_unreadable_gate_hides_only_its_own_skill_and_recovers(gated_home, monkeypatch):
+    import agent.skill_commands as sc
+    import tools.skills_tool as st
+
+    state = ["ready"]
+
+    def matches_apps(frontmatter):
+        if frontmatter.get("requires_apps") and state[0] == "broken":
+            raise ValueError("app folder name cannot be ordered")
+        return True
+
+    monkeypatch.setattr(st, "skill_matches_apps", matches_apps)
+    assert set(sc.get_interactive_skill_commands()) == PLAIN | APP
+    st.clear_skills_cache()  # the catalog's TTL ran out
+    state[0] = "broken"
+    assert set(sc.get_interactive_skill_commands()) == PLAIN
+    assert {s["name"] for s in st.find_all_skills()} == {"plain"}
+    state[0] = "ready"
+    assert set(sc.get_interactive_skill_commands()) == PLAIN | APP
+    assert {s["name"] for s in st.find_all_skills()} == {"plain", "needs-app"}
+
+
+def test_an_offer_flip_notifies_open_slash_menus_once(gated_home, monkeypatch):
+    """The change watcher sees a verdict move with no file changing, for disk and plugin skills, whether
+    or not a dispatch already re-selected the map; publishing the map itself is not a change."""
+    import agent.skill_commands as sc
+    import tools.skills_tool as st
+    from tui_gateway import server
+
+    ready, events = [False], []
+    monkeypatch.setattr(st, "skill_matches_apps", lambda fm: not fm.get("requires_apps") or ready[0])
+    for name in ("_change_sigs", "_change_checked_at", "_change_broadcast_at", "_change_backoff"):
+        monkeypatch.setattr(server, name, {})
+    monkeypatch.setattr(server, "_CHANGE_WATCHES", {"skills.changed": server._CHANGE_WATCHES["skills.changed"]})
+    monkeypatch.setattr(server, "_broadcast_global_event", lambda event, payload=None: events.append(event))
+
+    def polled(now):
+        events.clear()
+        server._broadcast_watched_changes(now=now)
+        return list(events)
+
+    assert polled(0.0) == []
+    sc.get_interactive_skill_commands()
+    assert polled(100.0) == []  # new gates, same verdicts
+    ready[0] = True
+    assert sc.resolve_skill_command_key("needs-app") == "/needs-app"  # dispatch re-selected first
+    assert polled(200.0) == ["skills.changed"]
+    sc.get_interactive_skill_commands()
+    assert polled(300.0) == []
+    ready[0] = False
+    assert polled(400.0) == ["skills.changed"]  # nobody looked anything up
+
+    # A flip between a client's first catalog and the watcher's first sight of its gates.
+    server._change_sigs["skills.changed"] = ()
+    ready[0] = True
+    assert polled(500.0) == ["skills.changed"]

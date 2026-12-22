@@ -1152,6 +1152,10 @@ def _build_replay_entry(
     # flushes skip rows already in state.db (#121462/#123462).
     if msg.get("_db_persisted"):
         entry["_db_persisted"] = True
+    # The load's row version, as the current-turn dict keeps it: a timestamp render changes the text, and
+    # only this digest lets compaction tell that re-render (archive the row) from an edit after the load (keep it).
+    if isinstance(msg.get("_db_row_snapshot"), str):
+        entry["_db_row_snapshot"] = msg["_db_row_snapshot"]
     # A merged user dict lost that stamp; this one is what ties it to its durable rows at compaction.
     # The other counts the rows the repair dropped behind a dict or folded into an assistant turn,
     # which this view cannot name either. Preserve the merge prefix for memory reads too.

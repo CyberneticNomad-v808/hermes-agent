@@ -31,22 +31,32 @@ let flight: CatalogFlight | null = null
 /** Set while the live session's catalog is incomplete: opening the menu after `at` loads it again. */
 let retry: { at: number; delayMs: number; rpc: GatewayRpc; setCatalog: SetCatalog; sid: null | string } | null = null
 
-/** The session whose skills are on screen; an incomplete answer with no skills must not blank them. */
-let skillsShown: { sid: null | string } | null = null
+/** The skill rows on screen and their session; an incomplete answer with no skills must not blank them. */
+let skillsShown: { rows: [string, string][]; sid: null | string } | null = null
+
+/** The skill rows of `r.pairs`. They come last, so a quick command of the same name does not win. */
+function skillRows(r: CommandsCatalogResponse): [string, string][] {
+  const last = new Map(r.pairs)
+
+  return Object.keys(r.skills ?? {}).map(name => [name, last.get(name) ?? ''])
+}
 
 function applyReply(r: CommandsCatalogResponse | null, own: CatalogFlight, setCatalog: SetCatalog) {
   const { rpc, sid } = own
   const incomplete = r?.skills_incomplete === true
 
-  if (r?.pairs && !(incomplete && !r.skill_count && skillsShown?.sid === sid)) {
-    skillsShown = r.skill_count ? { sid } : null
+  if (r?.pairs) {
+    // `skills_incomplete` is about skills alone: every other command in the answer is current.
+    const kept = incomplete && !r.skill_count && skillsShown?.sid === sid ? skillsShown.rows : []
+
+    skillsShown = { rows: kept.length ? kept : skillRows(r), sid }
     setCatalog({
       canon: r.canon ?? {},
       categories: r.categories ?? [],
       commands: r.commands ?? {},
-      pairs: r.pairs,
+      pairs: [...r.pairs, ...kept],
       retired: r.retired ?? {},
-      skillCount: r.skill_count ?? 0,
+      skillCount: r.skill_count || kept.length,
       sub: r.sub ?? {}
     })
   }

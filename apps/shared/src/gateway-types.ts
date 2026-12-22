@@ -110,6 +110,8 @@ export interface CommandsCatalogResponse {
    *  names are absent from `pairs`/`canon`; a client answers them with the notice and runs nothing. */
   retired?: Record<string, string>
   skill_count?: number
+  /** The skill commands, by name; their rows are the last ones in `pairs`. */
+  skills?: Record<string, { origin?: string; usage?: number }>
   sub?: Record<string, string[]>
   warning?: string
 }

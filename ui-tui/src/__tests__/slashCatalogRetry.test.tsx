@@ -7,14 +7,18 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type { GatewayRpc } from '../app/interfaces.js'
 import { $slashCatalog, refreshSlashCatalogOnSkillsChange, setSlashCatalog, useSlashCatalog } from '../app/slashCatalog.js'
+import { getTurnState } from '../app/turnStore.js'
 import { patchUiState, resetUiState } from '../app/uiStore.js'
 import { useComposerState } from '../app/useComposerState.js'
 
 
-const reply = (skills: string[], incomplete?: true): CommandsCatalogResponse => ({
-  canon: Object.fromEntries(skills.map(skill => [skill, skill])),
-  pairs: skills.map(skill => [skill, 'skill']),
+/** The gateway's own shape: skills are appended to `pairs` and named in `skills`, never in `canon`. */
+const reply = (skills: string[], incomplete?: true, quick: string[] = []): CommandsCatalogResponse => ({
+  canon: Object.fromEntries(quick.map(name => [name, name])),
+  categories: [{ name: 'User commands', pairs: quick.map(name => [name, 'quick']) }],
+  pairs: [...quick.map((name): [string, string] => [name, 'quick']), ...skills.map((name): [string, string] => [name, 'skill'])],
   skill_count: skills.length,
+  skills: Object.fromEntries(skills.map(skill => [skill, { origin: 'local', usage: 0 }])),
   ...(incomplete === undefined ? {} : { skills_incomplete: incomplete })
 })
 
@@ -76,7 +80,8 @@ function mountTui() {
   }
 }
 
-const shown = () => Object.keys($slashCatalog.get()?.canon ?? {})
+const rows = () => ($slashCatalog.get()?.pairs ?? []).map(([name, kind]) => `${kind} ${name}`)
+const shown = () => ($slashCatalog.get()?.pairs ?? []).map(([name]) => name)
 
 describe('slash catalog in a mounted composer', () => {
   let tui: ReturnType<typeof mountTui>
@@ -127,6 +132,58 @@ describe('slash catalog in a mounted composer', () => {
     tui.advance(600_000)
     await tui.type('', '/')
     expect(tui.requests()).toBe(4)
+  })
+
+  it('keeps the skills but takes every other command from an incomplete answer without skills', async () => {
+    await tui.release(reply(['/kept', '/same'], undefined, ['/removed', '/same']))
+
+    // Two in a row: the second must still know the skills the first one kept.
+    for (const quick of ['/added', '/newer']) {
+      tui.notice()
+      await tui.release({ ...reply([], true, [quick]), warning: `cannot read skills (${quick})` })
+      expect(rows()).toEqual([`quick ${quick}`, 'skill /kept', 'skill /same'])
+      expect($slashCatalog.get()).toMatchObject({
+        canon: { [quick]: quick },
+        categories: [{ name: 'User commands', pairs: [[quick, 'quick']] }],
+        skillCount: 2
+      })
+      expect(getTurnState().activity.at(-1)?.text).toBe(`cannot read skills (${quick})`)
+    }
+
+    tui.notice()
+    await tui.release(reply(['/part'], true, ['/newer']))
+    expect(rows()).toEqual(['quick /newer', 'skill /part']) // a list that came with skills is shown as sent
+    tui.notice()
+    await tui.release(reply([], true))
+    expect(rows()).toEqual(['skill /part'])
+
+    tui.notice()
+    await tui.release(reply(['/restored'], undefined, ['/newer']))
+    expect(rows()).toEqual(['quick /newer', 'skill /restored'])
+    tui.notice()
+    await tui.release(reply([], undefined, ['/newer']))
+    expect(rows()).toEqual(['quick /newer']) // a complete answer may really have none
+    tui.notice()
+    await tui.release(reply([], true, ['/newer']))
+    expect(rows()).toEqual(['quick /newer'])
+  })
+
+  it("never shows one session's kept skills in another", async () => {
+    await tui.release(reply(['/a-skill'], undefined, ['/a-quick']))
+    patchUiState({ sid: 'b' })
+    await vi.waitFor(() => expect(tui.pending).toHaveLength(1))
+    await tui.release(reply([], true, ['/b-quick']))
+    expect(rows()).toEqual(['quick /b-quick'])
+
+    tui.notice()
+    await tui.release(reply(['/b-skill'], undefined, ['/b-quick']))
+    patchUiState({ sid: 'a' })
+    await vi.waitFor(() => expect(tui.pending).toHaveLength(1))
+    await tui.release(reply([], true, ['/a-new']))
+    expect(rows()).toEqual(['quick /a-new'])
+    tui.notice()
+    await tui.release(reply(['/a-skill'], undefined, ['/a-new']))
+    expect(rows()).toEqual(['quick /a-new', 'skill /a-skill'])
   })
 
   it('never retries for a gateway that does not send skills_incomplete', async () => {

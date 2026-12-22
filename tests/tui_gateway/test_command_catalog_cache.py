@@ -503,3 +503,115 @@ def test_changing_error_text_does_not_loop_but_menu_and_failure_changes_are_anno
     (home / "config.yaml").write_text("display: {}\n", encoding="utf-8")
     broken[0] = False
     assert settle() >= 1 and catalog()["plugin_discovery_error"] == ""
+
+
+@pytest.fixture()
+def retry_pause(monkeypatch):
+    """Hold every retry in its pause: ``parked()`` waits for the next one, ``release()`` lets it go on."""
+    from types import SimpleNamespace
+
+    entered, go = threading.Semaphore(0), threading.Semaphore(0)
+
+    def pause(_seconds):
+        entered.release()
+        assert go.acquire(timeout=30)
+
+    def parked():
+        assert entered.acquire(timeout=10), "no retry was scheduled"
+
+    monkeypatch.setattr(cd, "time", SimpleNamespace(monotonic=cd.time.monotonic, sleep=pause))
+    yield SimpleNamespace(parked=parked, release=go.release)
+    go.release(10)
+    _drain_catalog_refreshes()
+
+
+@pytest.mark.parametrize("route", ["reload", "evict", "evict_healthy_too", "stays_healthy"])
+def test_healthy_menu_published_during_a_retry_pause_renews_the_retry(catalog_env, monkeypatch, retry_pause, route):
+    """A request that builds a good menu while a retry sleeps starts afresh: if the same config typo is back
+    when the retry wakes, that is a new failure with its own retry, and clients showing the good menu are told."""
+    home, _skills_dir, events = catalog_env
+    other = home.parent / "other"
+    _write_skill(other / "skills", "theirs")
+    monkeypatch.setitem(server._sessions, "B", {"profile_home": str(other), "cwd": str(other)})
+    if route.startswith("evict"):
+        monkeypatch.setattr(cd, "_MAX_CATALOG_SCOPES", 1)  # B's menu pushes ours out of the cache
+
+    def quick(name, kind="alias"):
+        (home / "config.yaml").write_text(
+            f"quick_commands:\n  {name}:\n    type: {kind}\n    target: help\n", encoding="utf-8")
+
+    def menu():
+        reply = vars(server)["handle_request"]({"id": "1", "method": "commands.catalog", "params": {}})
+        return {"/oldmenu", "/newmenu"} & set(reply["result"]["canon"])
+
+    quick("typo", "[alias]")
+    assert menu() == set()
+    retry_pause.parked()
+    if route.startswith("evict"):
+        _menu("B")
+    else:
+        sc.reload_skills()
+    quick("oldmenu")
+    assert menu() == {"/oldmenu"}
+    if route == "evict_healthy_too":
+        _menu("B")
+    if route == "stays_healthy":
+        retry_pause.release()
+        _drain_catalog_refreshes()
+        assert events == [("skills.changed", {})]  # for a client still showing the failed menu
+        return
+    quick("typo", "[alias]")
+    retry_pause.release()
+    retry_pause.parked()
+    wait_until(lambda: len(events) == 1, what="clients told the good menu is gone")
+    quick("newmenu")
+    retry_pause.release()
+    _drain_catalog_refreshes()
+    assert len(events) == 2 and menu() == {"/newmenu"}
+
+
+def test_skill_re_enabled_after_a_healthy_reload_during_a_retry_pause_is_found(catalog_env, monkeypatch, retry_pause):
+    """Same for a skill scan that fails, works for one reload, then fails again: nothing on disk moves
+    afterwards, so only a renewed retry can bring the re-enabled skill into the menu."""
+    home, skills_dir, events = catalog_env
+    _write_skill(skills_dir, "alpha")
+    _write_skill(skills_dir, "beta")
+    scan, catalog, broken, scanning = sc.scan_skill_commands, st._skill_catalog, [False], [False]
+
+    def tracked_scan():
+        scanning[0] = True
+        try:
+            return scan()
+        finally:
+            scanning[0] = False
+
+    def flaky_catalog(**kwargs):  # only the scan fails, so the previous skills stay listed without a warning
+        if broken[0] and scanning[0]:
+            raise OSError("briefly unreadable")
+        return catalog(**kwargs)
+
+    def enable_beta(enabled):
+        (home / "config.yaml").write_text(f"skills:\n  disabled: {'[]' if enabled else '[beta]'}\n", encoding="utf-8")
+
+    monkeypatch.setattr(sc, "scan_skill_commands", tracked_scan)
+    monkeypatch.setattr(st, "_skill_catalog", flaky_catalog)
+    enable_beta(False)
+    assert _menu() == {"/alpha"}
+    enable_beta(True)
+    broken[0] = True
+    cd.note_skills_changed()
+    assert _menu() == {"/alpha"}
+    retry_pause.parked()
+
+    enable_beta(False)
+    broken[0] = False
+    sc.reload_skills()
+    assert _menu() == {"/alpha"}
+    enable_beta(True)
+    broken[0] = True
+    retry_pause.release()
+    retry_pause.parked()
+    broken[0] = False
+    retry_pause.release()
+    _drain_catalog_refreshes()
+    assert events == [("skills.changed", {})] and _menu() == {"/alpha", "/beta"}

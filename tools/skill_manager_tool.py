@@ -41,7 +41,7 @@ from tools.skill_manager_guards import (
     _validate_delete_target, _is_background_review, _refusal as _err)
 from tools.skill_manager_batch import (
     _PATCH_EITHER_OR, _PATCH_NEEDS_NEW_STRING, _PATCH_NEEDS_OLD_STRING, _op_shape_error,
-    _provider_changed, _provider_claim, _skill_manage_batch)
+    _provider_changed, _provider_claim, _record_batch_write, _skill_manage_batch)
 from tools.skill_manager_scan import (
     _background_origin, _introduced_findings, _replaying_background_write, _scan_baseline)
 from tools.skills_guard import scan_skill, should_allow_install, format_scan_report
@@ -464,6 +464,7 @@ def _guarded_write(name: str, skill_dir: Path, target: Path, action: str, label:
             mkdir_under_hermes_home(target.parent)
             claim = _provider_claim(skill_dir)
             atomic_write_text(target, content, preserve_mode=True, create_mode=0o644)
+            _record_batch_write(skill_dir, action, label)
     except provenance.CatalogError as exc:
         return _err(str(exc))
     scan_error = _security_scan_skill(skill_dir, baseline, scope)
@@ -723,6 +724,7 @@ def _remove_file(name: str, file_path: str) -> dict[str, Any]:
         with skill_file_lock(provenance.lock_path()):
             provenance.refuse(skill_dir, target)
             target.unlink()
+            _record_batch_write(skill_dir, "remove_file", file_path)
             _rmdir_if_empty(target.parent, skill_dir)
     except provenance.CatalogError as exc:
         return _err(str(exc))

@@ -11,6 +11,7 @@ logs — except ``rollback_entry``, which FAILS CLOSED when its safety capture f
 from __future__ import annotations
 
 import contextvars
+import errno
 import hashlib
 from contextlib import suppress
 import json
@@ -173,8 +174,14 @@ def _snapshot_files(root: Path) -> list[Path]:
                 if entry.is_dir(follow_symlinks=False):
                     if entry.name not in _SNAPSHOT_EXCLUDE_DIRS:
                         pending.append(Path(entry.path))
-                elif entry.is_file():
-                    files.append(Path(entry.path))
+                else:
+                    try:
+                        if entry.is_file():
+                            files.append(Path(entry.path))
+                    except OSError as exc:
+                        # A cyclic link has no file bytes; keep the readable siblings.
+                        if exc.errno != errno.ELOOP or not entry.is_symlink():
+                            raise
     return sorted(files)
 
 
@@ -609,6 +616,22 @@ def _validate_entry_paths(entry: dict[str, Any]) -> Optional[str]:
     return None
 
 
+def _rollback_file(path: Path, *, removing: bool) -> bool:
+    try:
+        mode = path.stat().st_mode
+    except FileNotFoundError:
+        return False
+    except NotADirectoryError:
+        if removing:
+            return False
+        raise
+    if removing and stat.S_ISDIR(mode):
+        return False  # A replacement directory is not the file we would remove.
+    if not stat.S_ISREG(mode):
+        raise OSError(f"expected a regular file at {path}")
+    return True
+
+
 def rollback_entry(entry_id: str) -> tuple[bool, str]:
     """Restore the before-state of mutation *entry_id*. Fail-closed (mirrors
     agent/curator_backup.rollback): every before-blob must exist BEFORE any change, and a
@@ -648,13 +671,8 @@ def rollback_entry(entry_id: str) -> tuple[bool, str]:
     try:
         safety_before = []
         for p in sorted(touched):
-            # is_file() also returns False on permission and I/O failures.
-            try:
-                mode = Path(p).stat().st_mode
-            except FileNotFoundError:
+            if not _rollback_file(Path(p), removing=p not in blobs):
                 continue
-            if not stat.S_ISREG(mode):
-                raise OSError(f"expected a regular file at {p}")
             safety_before.append({"path": p, "sha256": _store_blob(Path(p).read_bytes())})
         safety_id = append_entry(
             "pre-rollback", entry.get("skill", "?"), before=safety_before, after=safety_before,
@@ -676,8 +694,8 @@ def rollback_entry(entry_id: str) -> tuple[bool, str]:
         p = str(item.get("path", ""))
         if p and p not in before_paths:
             try:
-                if not stat.S_ISREG(Path(p).stat().st_mode):
-                    raise OSError(f"expected a regular file at {p}")
+                if not _rollback_file(Path(p), removing=True):
+                    continue
                 Path(p).unlink()
                 removed += 1
             except FileNotFoundError:

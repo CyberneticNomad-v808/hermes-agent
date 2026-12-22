@@ -3,6 +3,7 @@
 through ``tools.skill_manager_tool`` so that module owns it."""
 
 from contextlib import suppress
+from contextvars import ContextVar
 from hermes_cli.skill_catalog import provenance
 from tools.skill_usage import skill_file_lock
 
@@ -262,6 +263,33 @@ def _provider_changed(before, directory):
     return data != before[0] or (before[1] is not None and inode != before[1])
 
 
+_batch_writes = ContextVar("skill_batch_writes", default=None)
+
+
+def _record_batch_write(directory, action, label):
+    # Record the destination before scans, ledger preparation or result formatting can fail.
+    if (writes := _batch_writes.get()) is not None:
+        writes.append((directory, action, label))
+
+
+def _rollback_writes(snapshots, writes, claims):
+    # A newly created skill can be addressed by its display name in a later
+    # operation. Its initial display-name lookup did not identify this folder.
+    owners = {claim[0]: name for name, claim in claims.items()}
+    applied = []
+    skipped = []
+    for directory, action, label in writes:
+        owner = owners.get(directory)
+        if owner is None:
+            skipped.append(f"ROLLBACK SKIPPED for unclaimed directory {directory}")
+            continue
+        applied.append({"name": owner, "action": action, "file_path": None if label == "SKILL.md" else label})
+    note, failed = _rollback(snapshots, applied, claims)
+    if skipped:
+        return "; ".join(skipped + ([note] if failed else [])), True
+    return note, failed
+
+
 def _rollback(snapshots, results, claims):
     """Undo only operations applied to the exact claimed path, never a fresh name lookup."""
     notes = []
@@ -392,16 +420,8 @@ def _skill_manage_batch(operations, default_name: str | None = None, task_id: st
         results = []
         pending = []
 
-        def rollback_applied():
-            # Dispatch can queue a successful write before returning its result.
-            # Count that write on ordinary errors and cancellation alike.
-            applied = results
-            if len(pending) > len(results):
-                index = len(results)
-                op = operations[index]
-                applied = [*results, {"name": names[index], "action": op["action"], "file_path": op.get("file_path")}]
-            return _rollback(snapshots, applied, claims)
-
+        writes = []
+        write_token = _batch_writes.set(writes)
         # None while applying operations; retain recovery copies if rollback itself is interrupted.
         rollback_failed = None
         token = _smt._skill_gate_bypass.set(True)
@@ -411,7 +431,7 @@ def _skill_manage_batch(operations, default_name: str | None = None, task_id: st
                                        task_id=task_id, session_id=session_id, _pending=pending)
                 if not parsed.get("success"):
                     rollback_failed = True
-                    note, rollback_failed = rollback_applied()
+                    note, rollback_failed = _rollback_writes(snapshots, writes, claims)
                     return _batch_failure(i, op, names[i], parsed, note)
                 entry = {"name": names[i], "action": op["action"],
                          "file_path": op.get("file_path"), "success": True}
@@ -421,14 +441,13 @@ def _skill_manage_batch(operations, default_name: str | None = None, task_id: st
                 results.append(entry)
             rollback_failed = False
         except BaseException:
-            # A cancellation can land after dispatch queued a successful write
-            # but before we recorded its result. Never infer a write merely
-            # from a requested operation: the path may belong to someone else.
+            # Only undo recorded writes, never an attempted operation on an unowned path.
             if rollback_failed is None:
                 rollback_failed = True
-                _, rollback_failed = rollback_applied()
+                _, rollback_failed = _rollback_writes(snapshots, writes, claims)
             raise
         finally:
+            _batch_writes.reset(write_token)
             _smt._skill_gate_bypass.reset(token)
             if rollback_failed:
                 # Keep the snapshots so the operator can still recover by hand.

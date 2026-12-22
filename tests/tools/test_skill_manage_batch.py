@@ -163,15 +163,8 @@ class TestSkillManageBatch(unittest.TestCase):
     def test_interrupt_after_create_rolls_back_before_propagating(self):
         from tools import skill_ledger
 
-        dispatch = self.smt._skill_manage_from
-
-        def interrupt_after_write(payload, **kwargs):
-            result = dispatch(payload, **kwargs)
-            self.assertTrue(json.loads(result)["success"])
-            raise error
-
         for error in (KeyboardInterrupt, RuntimeError):
-            with self.subTest(error=error), patch.object(self.smt, "_skill_manage_from", interrupt_after_write):
+            with self.subTest(error=error), patch.object(skill_ledger, "prepare_entry", side_effect=error):
                 ops = [{"action": "create", "content": SK.format(n="fresh")},
                        {"action": "write_file", "file_path": "references/a.md", "file_content": "a"}]
                 if error is KeyboardInterrupt:
@@ -181,6 +174,17 @@ class TestSkillManageBatch(unittest.TestCase):
                     self.assertEqual(self._call("fresh", ops)["failed_index"], 0)
                 self.assertFalse(os.path.exists(os.path.join(self.home, "skills", "fresh")))
                 self.assertEqual(skill_ledger.list_entries("fresh"), [])
+
+    def test_failed_batch_groups_writes_by_actual_directory(self):
+        folder = os.path.join(self.home, "skills", "cat", "fresh")
+        os.makedirs(folder)
+        result = self._call("display", [
+            {"action": "create", "name": "fresh", "category": "cat", "content": SK.format(n="display")},
+            {"action": "write_file", "file_path": "references/a.md", "file_content": "a"},
+            {"action": "patch", "old_string": "absent", "new_string": "no"},
+        ])
+        self.assertEqual(result["failed_index"], 2)
+        self.assertFalse(os.path.exists(os.path.join(folder, "references", "a.md")))
 
     def test_operation_exception_rolls_back_creation(self):
         from tools import skill_ledger, skill_usage

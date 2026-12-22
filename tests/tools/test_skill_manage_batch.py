@@ -264,6 +264,30 @@ class TestSkillManageBatch(unittest.TestCase):
         self.assertIn("rejected scan", result["error"])
         self.assertFalse(os.path.exists(path))
 
+    def test_missing_write_does_not_authorize_parent_cleanup(self):
+        from pathlib import Path
+
+        folder = Path(self.home) / "skills" / "fresh"
+        parent = folder / "references"
+        dispatch = self.smt._skill_manage_from
+
+        def replace_parent(payload, **kwargs):
+            if payload["action"] == "patch":
+                (parent / "a.md").unlink()
+                parent.rename(folder / "old")
+                parent.mkdir()
+            return dispatch(payload, **kwargs)
+
+        with patch.object(self.smt, "_skill_manage_from", replace_parent):
+            result = self._call("fresh", [
+                {"action": "create", "content": SK.format(n="fresh")},
+                {"action": "write_file", "file_path": "references/a.md", "file_content": "a"},
+                {"action": "patch", "old_string": "absent", "new_string": "no"},
+            ])
+        self.assertEqual(result["failed_index"], 2)
+        self.assertTrue(parent.is_dir())
+        self.assertFalse((folder / "SKILL.md").exists())
+
     def test_failed_create_removes_its_new_category(self):
         result = self._call("fresh", [
             {"action": "create", "category": "new", "content": SK.format(n="fresh")},

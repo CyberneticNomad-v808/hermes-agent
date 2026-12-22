@@ -201,11 +201,12 @@ def _remove_created(post_dir, versions):
             continue
         try:
             actual = _file_version(target, expected)
-            if actual is not None and actual != expected:
+            if actual is None:
+                continue  # No unlink, no ownership evidence for the parent.
+            if actual != expected:
                 changed = True
                 continue
-            if actual is not None:
-                target.unlink()
+            target.unlink()
         except OSError:
             changed = True
             continue  # Still undo the other files whose ownership we can establish.
@@ -298,6 +299,25 @@ class _BatchWrites:
     versions: dict = field(default_factory=dict)
     parents: list = field(default_factory=list)
 
+    def pin_category(self, parent):
+        # A removed directory's inode can immediately be reused. Hold it until
+        # rollback or commit; if pinning fails, leave the empty category alone.
+        with suppress(OSError):
+            info = parent.lstat()
+            fd = None
+            if os.name == "posix":
+                fd = os.open(parent, os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW)
+                if not os.path.samestat(info, os.fstat(fd)):
+                    os.close(fd)
+                    return
+            self.parents.append((parent, info, fd))
+
+    def close(self):
+        for _, _, fd in self.parents:
+            if fd is not None:
+                with suppress(OSError):
+                    os.close(fd)
+
 
 def _make_skill_dir(skill_dir: Path, category):
     # Serialize the gap between category creation and use with rollback cleanup.
@@ -312,8 +332,7 @@ def _make_skill_dir(skill_dir: Path, category):
                 if not parent.is_dir():
                     raise
             else:
-                info = parent.lstat()
-                writes.parents.append((parent, info.st_dev, info.st_ino))
+                writes.pin_category(parent)
         else:
             mkdir_under_hermes_home(parent)
         skill_dir.mkdir(exist_ok=False)
@@ -395,10 +414,9 @@ def _rollback_writes(snapshots, writes, claims):
     note, failed = _rollback(snapshots, applied, claims, writes)
     if writes.parents:
         with skill_file_lock(provenance.lock_path()):
-            for parent, dev, ino in writes.parents:
+            for parent, info, _ in writes.parents:
                 with suppress(OSError):
-                    current = parent.lstat()
-                    if (current.st_dev, current.st_ino) == (dev, ino):
+                    if os.path.samestat(info, parent.lstat()):
                         parent.rmdir()
     if skipped:
         return "; ".join(skipped + ([note] if failed else [])), True
@@ -561,6 +579,7 @@ def _skill_manage_batch(operations, default_name: str | None = None, task_id: st
                 _, rollback_failed = _rollback_writes(snapshots, writes, claims)
             raise
         finally:
+            writes.close()
             _batch_writes.reset(write_token)
             _smt._skill_gate_bypass.reset(token)
             if rollback_failed:

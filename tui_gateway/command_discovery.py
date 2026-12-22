@@ -231,7 +231,7 @@ _CATALOG_RETRY_DELAY_S = 1.0  # one retry of a degraded build, per scope and wat
 _MAX_CATALOG_SCOPES = 64
 _CATALOG_LOCK = threading.Lock()
 _CATALOG_CACHE: dict[tuple, "_CatalogCacheEntry"] = {}
-_CATALOG_INFLIGHT: set[tuple] = set()
+_CATALOG_INFLIGHT: dict[tuple, "_CatalogFlight"] = {}
 _skills_changed_epoch = 0
 # (home, project) scopes whose client was answered from a failed skill scan. No file need move when the scan
 # works again, so the change watcher retries them (:func:`settled_skill_scans`).
@@ -261,6 +261,19 @@ class _CatalogCacheEntry:
         if not self.failed:
             return self.payload, ()
         return {**self.payload, "warning": "", "plugin_discovery_error": ""}, self.failed
+
+
+@dataclass
+class _CatalogFlight:
+    """What a scope's running refresh knows. Every publication meanwhile updates it, so a healthy one renews
+    the retry and moves the comparison even if the cache evicts it; eviction alone changes neither."""
+    held: _CatalogCacheEntry  # the newest published entry, with the spent retry
+    diverged: bool = False  # published entries differed, so some client may hold an outdated menu
+
+    def publish(self, entry: _CatalogCacheEntry) -> None:
+        if entry.build_seq >= self.held.build_seq:
+            self.diverged = self.diverged or entry.announced() != self.held.announced()
+            self.held = entry
 
 
 @dataclass(frozen=True)
@@ -444,8 +457,12 @@ def _store_catalog_entry_locked(scope_key: tuple, entry: _CatalogCacheEntry) -> 
     current = _CATALOG_CACHE.get(scope_key)
     if current is not None and current.build_seq > entry.build_seq:
         return False  # a build that started later already published: never roll it back
-    if current is not None and entry.degraded:
-        entry = replace(entry, retried_epoch=max(entry.retried_epoch, current.retried_epoch))
+    flight = _CATALOG_INFLIGHT.get(scope_key)
+    if entry.degraded:
+        known = [e.retried_epoch for e in (current, flight and flight.held) if e is not None]
+        entry = replace(entry, retried_epoch=max([entry.retried_epoch, *known]))
+    if flight is not None:
+        flight.publish(entry)
     _CATALOG_CACHE.pop(scope_key, None)
     _CATALOG_CACHE[scope_key] = entry
     while len(_CATALOG_CACHE) > _MAX_CATALOG_SCOPES:
@@ -538,21 +555,22 @@ def _schedule_catalog_refresh(
     scope_key: tuple, held: _CatalogCacheEntry, load_cfg, module_loader, on_refresh, *, retry: bool = False,
 ) -> None:
     """Single-flight background rebuild for *scope_key* (caller must hold the active profile/cwd context).
-    ``held``: the entry clients were last told about; it also carries the spent retry, because the cached
-    entry can be evicted while this flight runs.
+    ``held``: the entry clients were last told about, with its spent retry (see ``_CatalogFlight``).
     ``retry``: rebuild a degraded entry once, after a pause; the watcher's notice is already spent, so
     nothing else would. A retry that fails too is the last until the next notice or healthy build."""
     with _CATALOG_LOCK:
         if scope_key in _CATALOG_INFLIGHT:
             return
         cached = _CATALOG_CACHE.get(scope_key)
-        spent = max(held.retried_epoch, cached.retried_epoch if cached is not None else -1)
+        flight = _CatalogFlight(held)
+        if cached is not None:
+            flight.publish(cached)  # another request may have published since the caller read ``held``
         if retry:
-            if cached is None or not cached.degraded or spent == _skills_changed_epoch:
+            if cached is None or not cached.degraded or flight.held.retried_epoch == _skills_changed_epoch:
                 return
-            spent = _skills_changed_epoch
-            _CATALOG_CACHE[scope_key] = replace(cached, retried_epoch=spent)
-        _CATALOG_INFLIGHT.add(scope_key)
+            flight.held = replace(flight.held, retried_epoch=_skills_changed_epoch)
+            _CATALOG_CACHE[scope_key] = replace(cached, retried_epoch=_skills_changed_epoch)
+        _CATALOG_INFLIGHT[scope_key] = flight
         cache_gen = _catalog_cache_gen
     from agent.memory_provider import spawn_context_thread
 
@@ -560,7 +578,6 @@ def _schedule_catalog_refresh(
         if retry:
             time.sleep(_CATALOG_RETRY_DELAY_S)
         notify = False
-        baseline = replace(held, retried_epoch=spent)  # the palette clients hold once this flight retires
         with _CATALOG_LOCK:
             flight_epoch = _skills_changed_epoch
         try:
@@ -569,22 +586,19 @@ def _schedule_catalog_refresh(
             built = _build_command_catalog(load_cfg, module_loader)
             after = _catalog_scope_state(load_cfg, module_loader)
             entry = _make_catalog_entry(built, before, after, build_seq)
-            if entry.degraded:
-                entry = replace(entry, retried_epoch=spent)
             with _CATALOG_LOCK:
                 if cache_gen == _catalog_cache_gen and _store_catalog_entry_locked(scope_key, entry):
-                    notify = entry.announced() != held.announced()
-                    baseline = entry
+                    notify = flight.diverged
         except Exception:  # health: allow BLE001 -- background refresh must never crash the daemon or clobber cached data
             logger.debug("background command_catalog refresh failed", exc_info=True)
         finally:
             with _CATALOG_LOCK:
-                _CATALOG_INFLIGHT.discard(scope_key)
+                _CATALOG_INFLIGHT.pop(scope_key, None)
                 # A watcher event during the flight may have been answered from this older scan
                 # (the refetch joined it): rescan once more so that change still reaches clients.
                 follow_up = cache_gen == _catalog_cache_gen and flight_epoch != _skills_changed_epoch
         with contextlib.suppress(Exception):  # the retry call is a no-op after a healthy build
-            _schedule_catalog_refresh(scope_key, baseline, load_cfg, module_loader, on_refresh, retry=not follow_up)
+            _schedule_catalog_refresh(scope_key, flight.held, load_cfg, module_loader, on_refresh, retry=not follow_up)
         if notify and on_refresh is not None:
             try:
                 on_refresh()
@@ -595,7 +609,7 @@ def _schedule_catalog_refresh(
         spawn_context_thread(_refresh, name="catalog-revalidate", daemon=True).start()
     except BaseException:
         with _CATALOG_LOCK:
-            _CATALOG_INFLIGHT.discard(scope_key)
+            _CATALOG_INFLIGHT.pop(scope_key, None)
         raise
 
 

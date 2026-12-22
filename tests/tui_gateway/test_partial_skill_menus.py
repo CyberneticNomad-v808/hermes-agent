@@ -3,11 +3,13 @@
 import errno
 import os
 from pathlib import Path
+import threading
 
 import pytest
 
 import agent.skill_commands as sc
 import tools.skills_tool as st
+from tests.waiting import wait_until
 from tui_gateway import command_discovery as cd
 from tui_gateway import server
 
@@ -29,8 +31,9 @@ class _Rig:
         for _ in range(2):
             reply = vars(server)["handle_request"](
                 {"id": "1", "method": "commands.catalog", "params": {"session_id": "s"}})["result"]
-            while cd._CATALOG_INFLIGHT:
-                cd.time.sleep(0.005)
+            # The threads, not ``_CATALOG_INFLIGHT``: a flight leaves that before it chains its retry.
+            wait_until(lambda: not any(t.name == "catalog-revalidate" for t in threading.enumerate()),
+                       timeout=30, what="background catalog refreshes finished")
         return {name[4:] for name in reply["skills"] if name.startswith("/in-")}, "skills_incomplete" in reply
 
     def poll(self) -> int:
@@ -119,6 +122,29 @@ def test_a_lost_folder_that_is_then_removed_ends_the_mark_and_the_notices(rig):
     for _ in range(3):
         assert rig.menu() == ({"local", "project"}, False)
         assert rig.poll() == 0
+
+
+def test_a_removed_folder_is_not_announced_while_a_skill_file_cannot_be_read(rig, monkeypatch):
+    """The menu's rescan reads each file again, so parses remembered from before the fault settle nothing."""
+    rig.down.add("external")
+    rig.menu()
+    rig.poll()
+    rig.roots["external"].rename(rig.home / "elsewhere")
+    rig.down.clear()
+    read, refused = Path.read_text, [True]
+
+    def read_text(path, *args, **kwargs):
+        if refused[0] and path.parent.name == "in-local":
+            raise OSError(errno.EMFILE, "Too many open files")
+        return read(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", read_text)
+    for _ in range(3):
+        assert rig.poll() == 0
+        assert rig.menu() == ({"local", "project"}, True)
+    refused[0] = False
+    assert rig.poll() == 1
+    assert (rig.menu(), rig.poll()) == (({"local", "project"}, False), 0)
 
 
 def test_the_mark_leaves_with_its_map(rig, monkeypatch):

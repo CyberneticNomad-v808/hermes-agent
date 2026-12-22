@@ -555,7 +555,8 @@ def scan_skill_commands(*, reuse_parses: bool = False, publish: bool = True) -> 
     signature = _skill_dirs_signature()
     profile_key = (platform, home)
     profile_sig = _profile_signature_from(signature)
-    cached_profile = _cached_profile_parses(key, signature, profile_sig, reuse_parses=reuse_parses)
+    # A check that publishes nothing must read the files: a remembered parse would call an unreadable one readable.
+    cached_profile = _cached_profile_parses(key, signature, profile_sig, reuse_parses=reuse_parses) if publish else None
     commands: dict[str, dict[str, Any]] = {}
     gates: _OfferGates = {}
     new_profile_entries: dict[str, Optional[tuple[dict, str, str]]] = {}

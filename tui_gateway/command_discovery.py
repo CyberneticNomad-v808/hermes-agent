@@ -340,7 +340,7 @@ def _scan_owed(scopes: list[tuple]) -> dict[tuple, bool]:
             cwd_token = set_session_cwd(project or os.path.sep)
             try:
                 with bind_profile_scope(home, hydrate_secrets=False), skill_commands.watch_scan_failures() as failures:
-                    skill_commands.scan_skill_commands(reuse_parses=True, publish=False)
+                    skill_commands.scan_skill_commands(publish=False)
                 scanned[home, project] = not failures
             except Exception:  # health: allow BLE001 -- still unreadable: asked again when its turn comes round
                 logger.debug("skill scan still failing", exc_info=True)

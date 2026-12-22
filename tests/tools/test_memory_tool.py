@@ -801,7 +801,11 @@ class TestExternalDriftGuard:
         path = self._plant_drift(store)
         drifted = path.read_bytes()
 
+        replace = os.replace
+
         def save_outside_then_fail(src, dst):
+            if path.read_bytes() != drifted:  # the retry would go through
+                return replace(src, dst)
             path.write_bytes(drifted + b" outside")
             raise OSError(errno.EACCES if contended else errno.EXDEV, "rename failed")
         with monkeypatch.context() as m:

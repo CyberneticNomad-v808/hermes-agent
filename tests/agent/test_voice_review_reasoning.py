@@ -221,6 +221,53 @@ def test_deferred_typed_review_ignores_a_later_voice_turn(tmp_path, monkeypatch)
         parent.release_clients()
 
 
+@pytest.mark.parametrize("newer, effort", [("voice", "none"), ("typed", "high")])
+def test_preempted_review_requeued_late_runs_with_the_newer_turns_settings(tmp_path, monkeypatch, newer, effort):
+    """A cancelled review that comes back after a newer turn queued its own lends only its scope: the
+    fork replays the newer snapshot at the newer turn's effort, not at the cancelled review's."""
+    import run_agent
+    from agent import background_review as bg
+    from agent import review_idle_queue as idle
+
+    with FakeLLMServer(default_text="done") as server:
+        parent = _voice_parent(server, tmp_path, monkeypatch)
+        queue, workers = idle.ReviewIdleQueue(), []
+        monkeypatch.setattr(queue, "_ensure_thread", lambda: None)
+        monkeypatch.setattr(idle, "QUEUE", queue)
+        monkeypatch.setattr(run_agent, "_review_should_defer", lambda *_: True)
+        monkeypatch.setattr(bg, "load_background_review_settings", lambda: (True, {}))
+
+        class HeldThread:
+            def __init__(self, *, target, **kwargs):
+                self.start = lambda: workers.append(target)
+
+        def turn(text, history=None):
+            parent._voice_turn_pending = text == "voice"
+            return parent.run_conversation(text, conversation_history=history)["messages"]
+
+        older = turn("typed" if newer == "voice" else "voice")
+        parent._spawn_background_review(older, review_memory=True)
+        item = queue._pending.pop(parent.session_id)
+        with monkeypatch.context() as scheduling:
+            scheduling.setattr(run_agent.threading, "Thread", HeldThread)
+            item.context.run(queue._dispatch, item)
+        latest = turn(newer, older)  # the live turn cancels the dispatched review
+        parent._spawn_background_review(latest, review_skills=True)
+        workers.pop()()  # the cancelled worker unwinds and requeues its older snapshot
+
+        merged = queue._pending.pop(parent.session_id)
+        assert (merged.kwargs["review_memory"], merged.kwargs["review_skills"]) == (True, True)
+        assert merged.kwargs["messages_snapshot"] == latest
+        fork, _, routed = merged.context.run(build_cache_parity_fork, merged.agent, max_iterations=2)
+        try:
+            assert not routed
+            fork.run_conversation("review", conversation_history=merged.kwargs["messages_snapshot"])
+        finally:
+            release_cache_parity_fork(parent, fork, task="background_review")
+            parent.release_clients()
+        assert server.main_requests()[-1]["reasoning_effort"] == effort
+
+
 def test_routed_review_keeps_its_own_effort_after_a_voice_turn(tmp_path, monkeypatch):
     with FakeLLMServer(default_text="done") as server:
         parent = _voice_parent(server, tmp_path, monkeypatch)

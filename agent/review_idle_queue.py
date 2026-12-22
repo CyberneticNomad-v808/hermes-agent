@@ -18,7 +18,7 @@ import logging
 import threading
 import time
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Callable, Dict, Optional
 
 logger = logging.getLogger(__name__)
@@ -104,14 +104,17 @@ class ReviewIdleQueue:
         reviews coalesce into one covering both scopes; a plugin's ``dispatch`` item only replaces."""
         with self._lock:
             existing = self._pending.get(session_key)
-            enqueued_at = existing.enqueued_at if existing is not None else self._now()
+            item = _PendingReview(
+                agent, session_key, kwargs, existing.enqueued_at if existing is not None else self._now(),
+                contextvars.copy_context(), dispatch)
             if existing is not None and existing.dispatch is None and dispatch is None:
-                # A preempted review comes back with the snapshot it started from: older than ``existing``.
-                newest = existing.kwargs if kwargs.get("_requeue_attempts") else kwargs
-                kwargs = {**newest, **{scope: bool(existing.kwargs.get(scope) or kwargs.get(scope))
-                                       for scope in ("review_memory", "review_skills")}}
-            self._pending[session_key] = _PendingReview(
-                agent, session_key, kwargs, enqueued_at, contextvars.copy_context(), dispatch)
+                # A preempted review comes back with the snapshot it started from: older than ``existing``,
+                # whose agent and context (the turn's reasoning settings) belong to its own snapshot.
+                newest = existing if kwargs.get("_requeue_attempts") else item
+                item = replace(newest, kwargs={
+                    **newest.kwargs, **{scope: bool(existing.kwargs.get(scope) or kwargs.get(scope))
+                                        for scope in ("review_memory", "review_skills")}})
+            self._pending[session_key] = item
         self._ensure_thread()
         self._wake.set()
         logger.info("Background review deferred (session=%s, queued=%d)", session_key[-12:], len(self._pending))

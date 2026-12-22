@@ -113,8 +113,8 @@ def test_coalesced_reviews_keep_every_scope_and_the_newest_snapshot(monkeypatch)
     q, clock = _make_queue()
     agent = _FakeAgent()
 
-    def _enqueue(snapshot, *, memory=False, skills=False, **extra):
-        q.enqueue(agent, "s1", {"messages_snapshot": [snapshot], "review_memory": memory,
+    def _enqueue(snapshot, *, memory=False, skills=False, owner=agent, **extra):
+        q.enqueue(owner, "s1", {"messages_snapshot": [snapshot], "review_memory": memory,
                                 "review_skills": skills, "task_cfg": {}, **extra})
 
     def _dispatched():
@@ -127,9 +127,10 @@ def test_coalesced_reviews_keep_every_scope_and_the_newest_snapshot(monkeypatch)
     _enqueue("new", skills=True)
     assert _dispatched() == (["new"], True, True)
 
-    # A preempted review returns with the snapshot it started from: older than one queued since.
+    # A preempted review returns with the snapshot it started from: older than one queued since,
+    # which also keeps its own agent (the session's may have been rebuilt in between).
     _enqueue("new", skills=True)
-    _enqueue("old", memory=True, _requeue_attempts=1)
+    _enqueue("old", memory=True, owner=_FakeAgent(), _requeue_attempts=1)
     assert _dispatched() == (["new"], True, True)
 
     # A plugin's queued fork is not a review scope: it is replaced, not merged.

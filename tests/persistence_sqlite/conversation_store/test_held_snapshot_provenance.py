@@ -102,7 +102,7 @@ def test_unresolved_model_switch_does_not_publish_two_pivots(backend, scope_a):
     db = store.holder()
     held = _load(db, [{"role": "user", "content": "Q"}, {"role": "assistant", "content": "A"}])
     marker = {"role": "user", "content": "pivot", "display_kind": "model_switch"}
-    append_message(db, "sid", **marker)
+    append_message(db, "sid", marker["role"], marker["content"], display_kind=marker["display_kind"])
     with pytest.raises(HeldRowRewrittenError):
         _commit(db, store, [*held, marker], [{"role": "user", "content": "S"}, marker], 1)
     assert [row["content"] for row in get_messages(db, "sid")] == ["Q", "A", "pivot"]

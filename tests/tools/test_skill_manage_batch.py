@@ -12,6 +12,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+import pytest
+
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
 SK = (
@@ -288,7 +290,7 @@ class TestSkillManageBatch(unittest.TestCase):
         self.assertTrue(parent.is_dir())
         self.assertFalse((folder / "SKILL.md").exists())
 
-    @unittest.skipUnless(os.name == "posix", "Directory pins use POSIX descriptors")
+    @pytest.mark.platforms("posix")
     def test_failed_category_pin_closes_descriptor(self):
         from pathlib import Path
         from tools import skill_manager_batch as batch

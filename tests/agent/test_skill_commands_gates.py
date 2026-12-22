@@ -148,7 +148,7 @@ def skills_watch(monkeypatch):
     events = []
     # Only this test's menus are open: another profile's gate flipping would send the event for them.
     for name in ("_skill_commands_by_key", "_skill_commands_sig_by_key", "_skill_command_gates_by_key",
-                 "_unserved_scopes", "_scope_recency", "_watching_scopes", "_left_watch_scopes"):
+                 "_partial_maps", "_unserved_scopes", "_scope_recency", "_watching_scopes", "_left_watch_scopes"):
         monkeypatch.setattr(sc, name, {}, raising=False)
     monkeypatch.setattr(sc, "_unserved_forgotten", False, raising=False)
     for name in ("_change_sigs", "_change_checked_at", "_change_broadcast_at", "_change_backoff"):

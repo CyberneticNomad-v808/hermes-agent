@@ -54,6 +54,10 @@ _skill_commands_sig_by_key: dict[tuple, Optional[tuple]] = {}
 # changing (Kanban toggled, an app installed), so a lookup re-asks them before reusing the map.
 _OfferGates = dict[str, tuple[dict[str, Any], bool]]
 _skill_command_gates_by_key: dict[tuple, _OfferGates] = {}
+# Published maps (same key) that lack the skills of a root that could not be listed. The lost root signs the same
+# for as long as it stays lost, so such a map is served again without a scan: this is what still reports it
+# incomplete. False once a scan that published nothing could list every root: the next lookup scans.
+_partial_maps: dict[tuple, bool] = {}
 # Scopes (same key) whose scan failed with no earlier map to serve: the client was handed an empty list.
 # Still watched, so it hears when the skills are readable; the next good scan removes the entry. The value is
 # ``(signature the failed scan took,)``, the same object for as long as the scope keeps failing on the same files.
@@ -539,6 +543,7 @@ def scan_skill_commands(*, reuse_parses: bool = False, publish: bool = True) -> 
     commands: dict[str, dict[str, Any]] = {}
     gates: _OfferGates = {}
     new_profile_entries: dict[str, Optional[tuple[dict, str, str]]] = {}
+    lost_roots: set[str] = set()
     scan_ok = False
     try:
         from agent.skill_utils import TIER_PROJECT, host_read_failure
@@ -549,7 +554,6 @@ def scan_skill_commands(*, reuse_parses: bool = False, publish: bool = True) -> 
         # project > local > create_dir > external precedence (live profile dir, #67277) and leaves
         # same-tier duplicates to their exact paths (`/skill a/one`), so a bare slug never guesses.
         # Hidden rows too: the catalog caches its own gate verdicts, while this scan asks them live.
-        lost_roots: set[str] = set()
         entries = _skill_catalog(include_hidden=True, strict=True, lost_roots=lost_roots)
         if lost_roots:
             signature = _signature_without(signature, lost_roots)
@@ -577,6 +581,11 @@ def scan_skill_commands(*, reuse_parses: bool = False, publish: bool = True) -> 
         logger.debug("Skill command scan failed", exc_info=True)
         _note_scan_failure("scan")
     if not publish:
+        if scan_ok and not lost_roots:
+            with _publish_lock:
+                for partial in _partial_maps:
+                    if partial[1:] == (home, project):
+                        _partial_maps[partial] = False
         return {}
     # Publish the scanned map atomically: a reader must see a consistent
     # (key, map) pair. Only the publish/lookup pair is locked; the scan above
@@ -602,6 +611,9 @@ def scan_skill_commands(*, reuse_parses: bool = False, publish: bool = True) -> 
                 _profile_skill_commands_by_key.pop(next(iter(_profile_skill_commands_by_key)), None)
         _skill_commands_sig_by_key[key] = signature
         _skill_command_gates_by_key[key] = gates
+        _partial_maps.pop(key, None)
+        if lost_roots:
+            _partial_maps[key] = True
         _publish_scope(_skill_commands_by_key, key, commands)
     return commands
 
@@ -634,7 +646,7 @@ def _publish_scope(table: Optional[dict], key: tuple, value: Any = None) -> None
                                       for sightings in (_watching_scopes, _left_watch_scopes)):
             _unserved_forgotten = True
         for scoped in (_scope_recency, _skill_commands_by_key, _skill_commands_sig_by_key,
-                       _skill_command_gates_by_key, _unserved_scopes, _last_interactive_skill_commands_by_key):
+                       _skill_command_gates_by_key, _partial_maps, _unserved_scopes, _last_interactive_skill_commands_by_key):
             scoped.pop(stale, None)
 
 
@@ -818,6 +830,7 @@ def get_skill_commands() -> dict[str, dict[str, Any]]:
         cached = _skill_commands_by_key.get(key)
         scanned_at = _skill_commands_sig_by_key.get(key)
         gates = _skill_command_gates_by_key.get(key, {})
+        still_lost = _partial_maps.get(key)
         if cached is not None:
             _publish_scope(None, key)
     if cached is not None:
@@ -828,8 +841,12 @@ def get_skill_commands() -> dict[str, dict[str, Any]]:
             _note_scan_failure("signature")
         if current is None or scanned_at is None:
             return cached
-        if current == scanned_at:
-            return cached if _offer_gates_hold(gates) else scan_skill_commands(reuse_parses=True)
+        if current == scanned_at and still_lost is not False:
+            if not _offer_gates_hold(gates):
+                return scan_skill_commands(reuse_parses=True)
+            if still_lost:
+                _note_scan_failure("root")
+            return cached
     # Scan outside the lock — file I/O and deferred imports; concurrent scans
     # are safe since each builds its own map.
     return scan_skill_commands()
@@ -852,8 +869,8 @@ _scan_failures: ContextVar[Optional[list[str]]] = ContextVar("skill_scan_failure
 
 @contextlib.contextmanager
 def watch_scan_failures():
-    """Yields a list that is non-empty once a lookup inside answered from the previously published map
-    because the disk could not be read: that answer is served, but it is not a fresh one."""
+    """Yields a list that is non-empty once a lookup inside answered without skills it could not read, or from
+    the previously published map because of that: the answer is served, but it is not a fresh or whole one."""
     failures: list[str] = []
     token = _scan_failures.set(failures)
     try:
@@ -1041,6 +1058,7 @@ def reload_skills() -> dict[str, Any]:
         _skill_commands_by_key.clear()
         _skill_commands_sig_by_key.clear()
         _skill_command_gates_by_key.clear()
+        _partial_maps.clear()
         _profile_skill_commands_by_key.clear()
     from tools.skills_tool import clear_skills_cache
     clear_skills_cache()  # the scan reads the shared catalog; an explicit reload must not hit its TTL

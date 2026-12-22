@@ -48,10 +48,13 @@ def catalog_env(tmp_path, monkeypatch):
     monkeypatch.setattr(server, "_served_profile_homes", set())
     monkeypatch.setattr(server, "_cfg_cache", None)
     monkeypatch.setattr(st, "SKILLS_DIR", skills_dir)
-    monkeypatch.setattr(sc, "_skill_commands_by_key", {})
-    monkeypatch.setattr(sc, "_skill_commands_sig_by_key", {})
-    monkeypatch.setattr(sc, "_profile_skill_commands_by_key", {})
-    monkeypatch.setattr(sc, "_scope_recency", {})
+    # A scope whose scan failed stays watched for the process: left behind, it is one more row in a later
+    # test's published_scopes_signature().
+    for name in ("_skill_commands_by_key", "_skill_commands_sig_by_key", "_skill_command_gates_by_key",
+                 "_partial_maps", "_profile_skill_commands_by_key", "_unserved_scopes", "_scope_recency",
+                 "_watching_scopes", "_left_watch_scopes"):
+        monkeypatch.setattr(sc, name, {})
+    monkeypatch.setattr(sc, "_unserved_forgotten", False)
     st.clear_skills_cache()
     _clear_catalog_cache()
 

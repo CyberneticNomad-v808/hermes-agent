@@ -5,6 +5,7 @@ The plugin's hooks, tools and MCP servers live in the gateway, so its slash comm
 from the gateway's ``commands.catalog``: no plugin code is imported or executed in the CLI process.
 """
 import queue
+from types import SimpleNamespace
 from unittest.mock import ANY
 
 import pytest
@@ -297,10 +298,65 @@ def test_a_hung_up_connection_rereads_the_sessions_skills(monkeypatch):
     assert _catalog_reads(conn) == 2
 
 
+def _clock(monkeypatch):
+    """The module's clock, moved by hand (``raising=False``: a module without one still runs the test)."""
+    now = [1000.0]
+    monkeypatch.setattr("hermes_cli.gateway_plugin_commands.time",
+                        SimpleNamespace(monotonic=lambda: now[0]), raising=False)
+    return now
+
+
+@pytest.mark.parametrize("loaded", [True, False])
+@pytest.mark.parametrize("cleared_by", ["time", "skills_changed", "session", "redial", "hang_up", "invalidate"])
+def test_typing_after_a_failed_skill_refresh_waits_on_the_gateway_once(monkeypatch, loaded, cleared_by):
+    """The prompt's ghost text looks skills up on the UI thread at every key, so a gateway that cannot
+    answer is asked once, not once per key; whatever could change its answer asks again at once."""
+    from prompt_toolkit.document import Document
+
+    from hermes_cli.commands_completion import SlashCommandAutoSuggest, cli_slash_completer
+    from hermes_cli.gateway_plugin_commands import invalidate, skills
+    clock = _clock(monkeypatch)
+    conn = _Conn({})
+    conn.extra = {"skills": ["/plain", "/planner"], "warning": "a notice"}
+    c = _cli(monkeypatch, conn)
+    suggest = SlashCommandAutoSuggest(completer=cli_slash_completer(c))
+
+    def ghost(text):
+        found = suggest.get_suggestion(None, Document(text))
+        return found and found.text
+    if loaded:
+        assert ghost("/plain /plan") == "ner"
+        conn.skills_rev += 1
+    conn.catalog_error = GatewayClientError("busy")
+    before = _catalog_reads(conn)
+    for end in range(len("/plain "), len("/plain /plan") + 1):
+        shown = ghost("/plain /plan"[:end])
+    assert shown == ("ner" if loaded else None)
+    assert skills(c, notes=True) == ("a notice" if loaded else "")
+    assert _catalog_reads(conn) == before + 1
+
+    conn.catalog_error, conn.extra = None, {"skills": ["/fresh"]}
+    if cleared_by == "time":
+        clock[0] += 60
+    elif cleared_by == "skills_changed":
+        conn.skills_rev += 1
+    elif cleared_by == "session":
+        c.session_id = "local-s2"
+    elif cleared_by == "redial":
+        conn.epoch += 1
+    elif cleared_by == "hang_up":
+        conn.closed = True
+    else:
+        invalidate(c)
+    assert set(skills(c) or ()) == {"/fresh"}
+    assert _catalog_reads(conn) == before + 2
+
+
 @pytest.mark.parametrize("failure", ["transport", "discovery"])
 def test_failed_skill_refresh_keeps_only_same_session_and_retries(monkeypatch, failure):
     from hermes_cli.gateway_plugin_commands import skills
 
+    clock = _clock(monkeypatch)
     conn = _Conn({})
     conn.extra = {"skills": ["/plain"], "warning": "old notice"}
     cli = _cli(monkeypatch, conn)
@@ -313,6 +369,7 @@ def test_failed_skill_refresh_keeps_only_same_session_and_retries(monkeypatch, f
     assert set(skills(cli) or ()) == {"/plain"}
     assert skills(cli, notes=True) == "old notice"
     conn.catalog_error, conn.extra = None, {"skills": ["/fresh"]}
+    clock[0] += 60
     assert set(skills(cli) or ()) == {"/fresh"}
     conn.catalog_error = GatewayClientError("unavailable")
     conn.skills_rev += 1
@@ -560,7 +617,6 @@ def test_the_gateway_plugins_list_reply_carries_default_platforms_under_its_cont
     """The gateway's real ``plugins.list`` handler sends each toolset's ``default_platforms``; the wire
     contract (``extra="forbid"``) must accept that reply, or strict checks reject every listing."""
     import asyncio
-    from types import SimpleNamespace
 
     from gateway.session_discovery import list_plugins
     from hermes_cli import plugins as plugins_mod

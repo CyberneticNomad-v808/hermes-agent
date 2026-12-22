@@ -9,7 +9,7 @@ from datetime import UTC, datetime
 
 import pytest
 
-from persistence import CompressionInProgress, RowVisibility
+from persistence import CompressionInProgress, HeldRowRewritten, RowVisibility
 from persistence.core.identity import MessageId, SessionId
 from persistence.conversation.messages import DB_PERSISTED_MARKER_KEY, HeldCoverage, HeldMessage, NewMessage, TranscriptRead, TranscriptView
 from persistence.conversation.sessions import NewSession
@@ -144,6 +144,20 @@ def test_a_carried_turn_with_no_stored_row_does_not_shift_the_tail_it_ends(backe
     states = _states(repo)
     assert (states[q2.id], states[a2.id]) == (RowVisibility.REWOUND, RowVisibility.REWOUND)
     assert (states[q1.id], states[a1.id]) == (RowVisibility.COMPACTION_ARCHIVED, RowVisibility.COMPACTION_ARCHIVED)
+
+
+def test_a_named_proof_never_clones_a_second_model_switch(backend, scope_a):
+    repo = backend.open(scope_a).messages
+    orig = _seed(repo, _msg("Q", 1), _msg("A", 2, "assistant"))
+    watermark = repo.active_watermark(SESSION)
+    repo.append(SESSION, _msg("pivot", 3, display_kind="model_switch"))
+    before = _live(repo)
+    # The pivot row is unseen and the replacement carries an unstamped pivot: cloning would publish two.
+    with pytest.raises(HeldRowRewritten) as refused:
+        repo.compact(SESSION, [_msg("S", 4, "assistant"), _msg("pivot", 3, display_kind="model_switch")],
+                     watermark=watermark, coverage=HeldCoverage(covered_ids=tuple(o.id for o in orig)), carried_tail_count=1)
+    assert refused.value.session_id == SESSION
+    assert _live(repo) == before
 
 
 def test_compaction_returns_the_ids_its_replacement_rows_received(backend, scope_a):

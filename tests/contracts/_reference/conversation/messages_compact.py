@@ -466,7 +466,12 @@ class MessageCompactMixin(MessageBase):
                 self._require_session(scope, session_id)
             active = transcript.active()
             floor = None if watermark is None else int(watermark.last_active or 0)
-            superseded, tail = _superseded(active, replacement, carried_tail_count, _carried_ids(active, carried), _proved_ids(transcript.rows, coverage, floor, session_id), watermark)
+            proved = _proved_ids(transcript.rows, coverage, floor, session_id)
+            superseded, tail = _superseded(active, replacement, carried_tail_count, _carried_ids(active, carried), proved, watermark)
+            # A model switch is a singleton (``coverage._named_row_plan``): a holding proof never clones a second pivot.
+            if proved is not None and any(row.message.display_kind == "model_switch" for row in tail) and any(
+                    m.display_kind == "model_switch" for m in replacement):
+                raise HeldRowRewritten(session_id)
             for row in active:
                 row.visibility = RowVisibility.REWOUND if row.id in superseded else RowVisibility.COMPACTION_ARCHIVED
             inserted = insert_rows(self._ns(scope), transcript, replacement)

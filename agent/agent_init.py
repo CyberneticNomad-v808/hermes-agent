@@ -1116,8 +1116,7 @@ def _init_memory(agent, _agent_cfg, skip_memory, platform, memory_manager=None):
     agent._memory_enabled = False
     agent._user_profile_enabled = False
     agent._memory_nudge_interval = 10
-    agent._turns_since_memory = 0
-    agent._iters_since_skill = 0
+    agent._turns_since_memory = agent._iters_since_skill = 0
     agent._pending_reviews = frozenset()  # review_signals: announced as due, not scheduled yet
     from agent.safe_worker_policy import safe_worker_enabled
     from tools.context import host_feature_enabled

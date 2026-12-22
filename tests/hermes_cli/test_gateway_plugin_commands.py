@@ -437,6 +437,117 @@ def test_resuming_a_session_whose_skill_read_failed_asks_again(monkeypatch, fail
     assert _catalog_reads(conn) == before + 1
 
 
+def _opened(c, capsys, surface):
+    """The skills a surface the user opened shows (``/help skills`` or the Ctrl+P palette)."""
+    if surface == "palette":
+        return {row[0] for row in c._build_command_palette_entries()} & {"/plain", "/planner", "/late"}
+    capsys.readouterr()
+    c.show_help("skills")
+    out = capsys.readouterr().out
+    return {name for name in ("/plain", "/planner", "/late") if name in out}
+
+
+@pytest.mark.parametrize("answer", ["complete", "incomplete", "failed"])
+@pytest.mark.parametrize("surface", ["help", "palette"])
+def test_opening_an_incomplete_skill_menu_rereads_it_at_most_once_per_wait(monkeypatch, capsys, surface, answer):
+    """The gateway could not scan every skill and may never announce the recovery: opening the menu after
+    the wait asks once more. Typing never does, and a failed retry keeps the menu already served."""
+    clock = _clock(monkeypatch)
+    conn = _Conn({})
+    conn.extra = {"skills": ["/plain", "/planner"], "skills_incomplete": True}
+    c = _cli(monkeypatch, conn)
+    ghost = _typing(c)
+    assert ghost("/plain /plan") == "ner"
+    assert _opened(c, capsys, surface) == {"/plain", "/planner"} and _catalog_reads(conn) == 1
+    for _ in range(4):
+        clock[0] += 60
+        assert ghost("/plain /plan") == "ner"
+    assert _catalog_reads(conn) == 1
+
+    if answer == "failed":
+        conn.catalog_error = GatewayClientError("busy")
+    else:
+        conn.extra = {"skills": ["/plain", "/planner", "/late"], "skills_incomplete": answer == "incomplete"}
+    shown = {"/plain", "/planner"} if answer == "failed" else {"/plain", "/planner", "/late"}
+    for _ in range(3):
+        assert _opened(c, capsys, surface) == shown and ghost("/plain /plan") == "ner"
+    assert _catalog_reads(conn) == 2
+    clock[0] += 60
+    ghost("/plain /plan")
+    assert _catalog_reads(conn) == 2
+    assert _opened(c, capsys, surface) == shown
+    assert _catalog_reads(conn) == 2 + (answer != "complete")
+
+
+def test_a_menu_from_a_gateway_without_the_incomplete_flag_is_never_reread(monkeypatch, capsys):
+    clock = _clock(monkeypatch)
+    conn = _Conn({})
+    conn.extra = {"skills": ["/plain"]}
+    c = _cli(monkeypatch, conn)
+    for surface in ("help", "palette") * 2:
+        assert _opened(c, capsys, surface) == {"/plain"}
+        clock[0] += 60
+    assert _catalog_reads(conn) == 1
+
+
+def test_menus_opened_during_an_incomplete_menus_retry_share_it(monkeypatch, capsys):
+    """Ctrl+P while ``/help`` waits on the gateway shows the current menu instead of asking again."""
+    clock = _clock(monkeypatch)
+    conn = _Conn({})
+    conn.extra = {"skills": ["/plain"], "skills_incomplete": True}
+    c = _cli(monkeypatch, conn)
+    _opened(c, capsys, "help")
+    clock[0] += 60
+    during = []
+    conn.after_catalog = lambda: during.append(_opened(c, capsys, "palette"))
+    conn.extra = {"skills": ["/plain", "/late"]}
+    assert _opened(c, capsys, "help") == {"/plain", "/late"}
+    assert during == [{"/plain"}] and _catalog_reads(conn) == 2
+
+
+def test_a_submitted_skill_reads_an_incomplete_catalog_once(monkeypatch):
+    """The name's own miss re-reads the catalog; the retry adds no second read to one command."""
+    clock = _clock(monkeypatch)
+    conn = _Conn({})
+    conn.extra = {"skills": ["/plain"], "skills_incomplete": True}
+    c = _cli(monkeypatch, conn)
+    ran = []
+    monkeypatch.setattr(HermesCLI, "_run_skill_slash_command", lambda self, cmd, *_a: ran.append(cmd))
+    for submitted in range(1, 4):
+        c._process_unregistered_slash("/plain", "/plain")
+        assert _catalog_reads(conn) == submitted
+        clock[0] += 60
+    assert ran == ["/plain"] * 3
+
+
+@pytest.mark.parametrize("moved", ["session", "epoch", "visit"])
+def test_an_incomplete_menus_failed_retry_stays_with_the_visit_that_asked(monkeypatch, capsys, moved):
+    """A retry that fails after the user moved on neither shows the old menu nor delays the new one's read."""
+    clock = _clock(monkeypatch)
+    conn = _Conn({})
+    conn.extra = {"skills": ["/plain"], "skills_incomplete": True}
+    c = _cli(monkeypatch, conn)
+    _opened(c, capsys, "help")
+    clock[0] += 60
+    answer = conn.call_tagged
+
+    def failing(method, **params):
+        conn.call_tagged = answer
+        conn.calls.append((method, params))
+        if moved == "session":
+            c.session_id = "local-s2"
+        elif moved == "epoch":
+            conn.epoch += 1
+        else:
+            c._session_visit = object()  # /resume away and back: the list is still this session's
+        raise GatewayClientError("busy")
+    conn.call_tagged = failing
+    assert _opened(c, capsys, "palette") == ({"/plain"} if moved == "visit" else set())
+    conn.extra = {"skills": ["/late"]}
+    assert _opened(c, capsys, "palette") == {"/late"}
+    assert _catalog_reads(conn) == 3
+
+
 @pytest.mark.parametrize("failure", ["transport", "discovery"])
 def test_failed_skill_refresh_keeps_only_same_session_and_retries(monkeypatch, failure):
     from hermes_cli.gateway_plugin_commands import skills

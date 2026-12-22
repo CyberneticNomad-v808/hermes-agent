@@ -57,6 +57,12 @@ _skill_command_gates_by_key: dict[tuple, _OfferGates] = {}
 # Scopes (same key) whose scan failed with no earlier map to serve: the client was handed an empty list.
 # Still watched, so it hears when the skills are readable; the next good scan removes the entry.
 _unserved_scopes: dict[tuple, None] = {}
+# ``{(home, project): (live signature, {platform: published signature})}`` as of the change watcher's last
+# pass, and the same record for scopes that have since left its bounded watch list. A map nobody looks up
+# again stays stale; this is how a scope returning to the list is not announced for it a second time.
+_ScopeSighting = tuple[Any, dict[Optional[str], Optional[tuple]]]
+_watching_scopes: dict[tuple, _ScopeSighting] = {}
+_left_watch_scopes: dict[tuple, _ScopeSighting] = {}
 # Parsed profile-global skill commands keyed by (platform, home):
 #   (profile_sig, {skill_md_path_str: (frontmatter, name, description) | None})
 # Entries are unfiltered parses: platform/environment/app gates, the disabled set and collisions are
@@ -626,14 +632,16 @@ def _recent_watched_scopes() -> list[tuple[str, Optional[str]]]:
 
 def published_scope_baseline_differs(home: str, project: Optional[str], live: Any) -> bool:
     """Whether *live* (the watcher's signature for ``(home, project)``) differs from the baseline
-    the scope's command map was published at.
+    any of the scope's command maps was published at: Telegram's up-to-date menu does not make an open
+    TUI's stale one current.
 
     The change watcher only diffs scopes it already signed on its previous poll; a scope a client
     fetched (publishing its map) just before a skill landed is new to the watcher, so the published
     baseline is the only record of what that client saw. A scope whose scan failed differs as soon as it
-    is readable; otherwise False when no baseline exists or any baseline matches. Baselines published
+    is readable; otherwise False when no baseline exists or every baseline matches. Baselines published
     under another messaging platform carry that platform's ``platform_disabled`` set, so only their tree
-    and OS components are compared.
+    and OS components are compared. A map the watcher already saw beside this same *live* before the
+    scope left its list is skipped: clients were told then.
     """
     ambient = _resolve_skill_commands_platform()
     with _publish_lock:
@@ -641,16 +649,34 @@ def published_scope_baseline_differs(home: str, project: Optional[str], live: An
             return True
         baselines = [(platform, sig) for (platform, h, p), sig in _skill_commands_sig_by_key.items()
                      if h == home and p == project and sig is not None]
-    if not baselines:
-        return False
+        seen_live, seen = _left_watch_scopes.get((home, project), (None, {}))
     for platform, sig in baselines:
+        # Identity: every scan publishes a new signature object, so a map served again since is compared.
+        if seen.get(platform) is sig and seen_live == live:
+            continue
         if platform == ambient:
-            if sig == live:
-                return False
-        elif (isinstance(sig, tuple) and isinstance(live, tuple) and len(sig) == len(live) == 3
-              and sig[0] == live[0] and sig[2] == live[2]):
-            return False
-    return True
+            same = sig == live
+        else:
+            same = (isinstance(sig, tuple) and isinstance(live, tuple) and len(sig) == len(live) == 3
+                    and sig[0] == live[0] and sig[2] == live[2])
+        if not same:
+            return True
+    return False
+
+
+def _note_watched_scopes(rows: list[tuple]) -> None:
+    """Record this pass's *rows* beside the maps they cover, keeping the last record of a scope that left
+    the list for as long as one of its maps is still published."""
+    with _publish_lock:
+        published: dict[tuple, dict[Optional[str], Optional[tuple]]] = {}
+        for (platform, home, project), sig in _skill_commands_sig_by_key.items():
+            published.setdefault((home, project), {})[platform] = sig
+        current = {(home, project): (live, published.get((home, project), {})) for home, project, live in rows if home}
+        _left_watch_scopes.update((scope, seen) for scope, seen in _watching_scopes.items() if scope not in current)
+        for scope in [scope for scope in _left_watch_scopes if scope not in published]:
+            del _left_watch_scopes[scope]
+        _watching_scopes.clear()
+        _watching_scopes.update(current)
 
 
 def _published_offer_gates() -> dict[tuple[str, str], tuple[dict[str, Any], set[bool]]]:
@@ -716,6 +742,7 @@ def published_scopes_signature() -> tuple:
             finally:
                 reset_session_cwd(cwd_token)
                 reset_hermes_home_override(home_token)
+    _note_watched_scopes(rows)
     return tuple(rows)
 
 

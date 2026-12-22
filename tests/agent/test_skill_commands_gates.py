@@ -1,4 +1,5 @@
 """Offer-time gates (``environments:`` / ``requires_apps:``) stay live behind the slash-command caches."""
+import contextlib
 from pathlib import Path
 
 import pytest
@@ -147,7 +148,7 @@ def skills_watch(monkeypatch):
     events = []
     # Only this test's menus are open: another profile's gate flipping would send the event for them.
     for name in ("_skill_commands_by_key", "_skill_commands_sig_by_key", "_skill_command_gates_by_key",
-                 "_unserved_scopes", "_scope_recency"):
+                 "_unserved_scopes", "_scope_recency", "_watching_scopes", "_left_watch_scopes"):
         monkeypatch.setattr(sc, name, {}, raising=False)
     for name in ("_change_sigs", "_change_checked_at", "_change_broadcast_at", "_change_backoff"):
         monkeypatch.setattr(server, name, {})
@@ -299,3 +300,94 @@ def test_a_menu_read_while_descriptors_ran_out_is_corrected_once(gated_home, mon
     broken[0] = False
     assert [said(), said()] == [1, 0]
     assert menu() == {"/plain", "/late"}
+
+
+def _fetch_menu(monkeypatch, platform=None):
+    """One surface looks its slash menu up; only the lookup runs under *platform*, never the watcher."""
+    import agent.skill_commands as sc
+    with monkeypatch.context() as scoped:
+        scoped.setenv("HERMES_PLATFORM", platform or "")
+        return set(sc.get_skill_commands())
+
+
+@contextlib.contextmanager
+def _in_home(home):
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+    token = set_hermes_home_override(home)
+    try:
+        yield
+    finally:
+        reset_hermes_home_override(token)
+
+
+@pytest.fixture
+def launched_elsewhere(skills_watch, tmp_path):
+    """The same poll in a gateway launched from another profile: the launch profile's own files are always
+    watched, so only there does a menu's profile become new to the watcher."""
+    def polled(now):
+        with _in_home(tmp_path / "launch"):
+            return skills_watch(now)
+    return polled
+
+
+def _install(home, name):
+    (home / "skills" / name).mkdir(parents=True)
+    (home / "skills" / name / "SKILL.md").write_text(f"---\nname: {name}\ndescription: d\n---\nbody\n", encoding="utf-8")
+
+
+@pytest.mark.parametrize("stale,current", [(None, "telegram"), ("telegram", None)])
+def test_a_current_menu_does_not_hide_an_install_from_a_stale_one(
+    gated_home, monkeypatch, launched_elsewhere, tmp_path, stale, current,
+):
+    """Telegram rebuilding its menu after an install must not leave an open TUI on the old one."""
+    assert launched_elsewhere(0.0) == []
+    assert "/late" not in _fetch_menu(monkeypatch, stale)
+    _install(tmp_path / "home", "late")
+    assert "/late" in _fetch_menu(monkeypatch, current)
+    assert launched_elsewhere(100.0) == ["skills.changed"]
+    assert launched_elsewhere(200.0) == launched_elsewhere(300.0) == []  # said once, though nobody refetched
+    assert "/late" in _fetch_menu(monkeypatch, stale)
+    assert launched_elsewhere(400.0) == []
+
+
+def test_menus_that_differ_only_by_platform_or_profile_are_not_stale(gated_home, monkeypatch, launched_elsewhere, tmp_path):
+    config = tmp_path / "home" / "config.yaml"
+    config.write_text("skills:\n  platform_disabled:\n    telegram: [plain]\n", encoding="utf-8")
+    assert launched_elsewhere(0.0) == []
+    assert _fetch_menu(monkeypatch) == {"/plain"}
+    assert _fetch_menu(monkeypatch, "telegram") == set()
+    _install(tmp_path / "other", "elsewhere")
+    with _in_home(tmp_path / "other"):
+        assert _fetch_menu(monkeypatch) == {"/elsewhere"}
+    assert launched_elsewhere(100.0) == []
+
+
+def test_a_menu_nobody_refetches_is_announced_once_across_watch_list_churn(gated_home, monkeypatch, launched_elsewhere, tmp_path):
+    """A scope pushed off the bounded watch list and back must not announce the same old map each time,
+    but a change made while it was away still counts."""
+    import agent.skill_commands as sc
+
+    monkeypatch.setattr(sc, "_MAX_WATCHED_SCOPES", 1)
+    home = tmp_path / "home"
+
+    def leave_and_return(now, while_away=lambda: None):
+        with _in_home(tmp_path / "other"):
+            _fetch_menu(monkeypatch)
+        sent = launched_elsewhere(now)
+        while_away()
+        _fetch_menu(monkeypatch)
+        return sent + launched_elsewhere(now + 100.0)
+
+    assert launched_elsewhere(0.0) == []
+    _fetch_menu(monkeypatch, "telegram")  # never looked up again
+    _install(home, "late")
+    _fetch_menu(monkeypatch)
+    assert launched_elsewhere(100.0) == ["skills.changed"]
+    assert leave_and_return(200.0) == []
+    assert leave_and_return(400.0) == []
+    assert leave_and_return(600.0, lambda: _install(home, "later")) == ["skills.changed"]
+    assert leave_and_return(800.0) == []
+
+    monkeypatch.setattr(sc, "_MAX_CACHED_SCOPES", 1)  # the maps themselves are dropped: so is the record
+    leave_and_return(1000.0)
+    assert set(sc._left_watch_scopes) <= {key[1:] for key in sc._skill_commands_sig_by_key}

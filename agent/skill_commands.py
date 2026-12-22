@@ -654,14 +654,11 @@ def _published_offer_gates() -> dict[tuple[str, str], tuple[dict[str, Any], set[
 def published_offer_rows() -> tuple:
     """``(home, spec, offered now)`` for every gate behind a published map: the part of the change
     watcher's signature that moves when an app is installed or Kanban toggled, with no skill file changing."""
-    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+    from agent.runtime_scope import bind_profile_scope
     rows = []
     for (home, spec_key), (spec, _verdicts) in sorted(_published_offer_gates().items(), key=lambda item: item[0]):
-        token = set_hermes_home_override(home)
-        try:
+        with bind_profile_scope(home, hydrate_secrets=False):
             rows.append((home, spec_key, _offered_now(spec)))
-        finally:
-            reset_hermes_home_override(token)
     return tuple(rows)
 
 

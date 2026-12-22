@@ -143,17 +143,18 @@ def test_an_offer_flip_notifies_open_slash_menus_once(gated_home, monkeypatch):
     import agent.skill_commands as sc
     import tools.skills_tool as st
     from tui_gateway import server
+    watcher = vars(server)  # watcher functions are assembled at runtime
 
     ready, events = [False], []
     monkeypatch.setattr(st, "skill_matches_apps", lambda fm: not fm.get("requires_apps") or ready[0])
     for name in ("_change_sigs", "_change_checked_at", "_change_broadcast_at", "_change_backoff"):
         monkeypatch.setattr(server, name, {})
-    monkeypatch.setattr(server, "_CHANGE_WATCHES", {"skills.changed": server._CHANGE_WATCHES["skills.changed"]})
+    monkeypatch.setattr(server, "_CHANGE_WATCHES", {"skills.changed": watcher["_CHANGE_WATCHES"]["skills.changed"]})
     monkeypatch.setattr(server, "_broadcast_global_event", lambda event, payload=None: events.append(event))
 
     def polled(now):
         events.clear()
-        server._broadcast_watched_changes(now=now)
+        watcher["_broadcast_watched_changes"](now=now)
         return list(events)
 
     assert polled(0.0) == []
@@ -168,6 +169,6 @@ def test_an_offer_flip_notifies_open_slash_menus_once(gated_home, monkeypatch):
     assert polled(400.0) == ["skills.changed"]  # nobody looked anything up
 
     # A flip between a client's first catalog and the watcher's first sight of its gates.
-    server._change_sigs["skills.changed"] = ()
+    watcher["_change_sigs"]["skills.changed"] = ()
     ready[0] = True
     assert polled(500.0) == ["skills.changed"]

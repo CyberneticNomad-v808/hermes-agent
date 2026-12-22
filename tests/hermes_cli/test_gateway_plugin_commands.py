@@ -16,6 +16,7 @@ from hermes_cli.gateway_client import GatewayClientError
 
 
 class _Conn:
+    skills_rev = 0
     closed = False
     final = False
     epoch = 1
@@ -302,7 +303,9 @@ def test_skills_changed_drops_the_attached_clis_skill_list(monkeypatch):
     try:
         def changed():
             seen = real.skills_rev
-            real.loop.call_soon_threadsafe(real._live[0].events.put_nowait, {
+            loop, live = real.loop, real._live
+            assert loop is not None and live is not None
+            loop.call_soon_threadsafe(live[0].events.put_nowait, {
                 "jsonrpc": "2.0", "method": "event", "params": {"type": "skills.changed", "payload": {}}})
             wait_until(lambda: real.skills_rev != seen, timeout=5)
             conn.skills_rev = real.skills_rev

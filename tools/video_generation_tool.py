@@ -25,7 +25,8 @@ from agent.video_gen_provider import (
     check_media_request,
     checked_media_list,
     checked_media_str,
-    error_response)
+    error_response,
+    whole_number)
 from tools.registry import registry, tool_error
 from utils.booleans import parse_bool_token
 
@@ -148,6 +149,27 @@ def _coerce_bool(value: Any) -> Optional[bool]:
     if isinstance(value, bool):
         return value
     return parse_bool_token(value) if isinstance(value, str) else None
+
+
+def _strict_setting_error(args: dict[str, Any], caps: dict[str, Any]) -> Optional[str]:
+    """For a ``strict_duration`` model, why a raw setting would be coerced into a different (billed) job, else None."""
+    if not caps.get("strict_duration"):
+        return None
+    given = {key: value for key, value in args.items() if value is not None}  # only None is omitted; "" is a value
+    lo, hi = caps["min_duration"], caps["max_duration"]
+    seconds = whole_number(given.get("duration", lo))
+    if type(seconds) is not int or not lo <= seconds <= hi:
+        return f"duration must be a whole number of seconds from {lo} to {hi}, not {given['duration']!r}."
+    if type(whole_number(given.get("seed", 0))) is not int:
+        return f"seed must be a whole number, not {given['seed']!r}."
+    for key in ("audio", "upscale"):
+        if key in given and _coerce_bool(given[key]) is None:
+            return f"{key} must be true or false, not {given[key]!r}."
+    for key in ("aspect_ratio", "resolution", "negative_prompt"):
+        value = given.get(key, "omitted")
+        if not isinstance(value, str) or (key != "negative_prompt" and not value.strip()):  # a blank negative prompt asks for nothing
+            return f"{key} must be non-empty text, not {value!r}. Omit it for the default."
+    return None
 
 
 # Reference lists the tool accepts, keyed by the capabilities() count that advertises each one.
@@ -286,6 +308,8 @@ def _handle_video_generate(args: dict[str, Any], **_kw: Any) -> str:
                                  if provider is not None else ({}, None))
     if media_error is not None:
         return tool_error(media_error)
+    if strict_error := _strict_setting_error(args, caps):
+        return tool_error(strict_error)
     model_options, options_error = _model_options(args, caps) if provider is not None else (None, None)
     if options_error is not None:
         return tool_error(options_error)
@@ -318,6 +342,8 @@ def _handle_video_generate(args: dict[str, Any], **_kw: Any) -> str:
         for key in ("resolution", "aspect_ratio"):
             if not args.get(key):
                 optional.pop(key, None)  # let the provider distinguish omissions from conflicting explicit options
+    if caps.get("aspect_ratio_follows_input") and not args.get("aspect_ratio"):
+        optional.pop("aspect_ratio", None)  # the start image or the model decides, which a filled-in 16:9 would override
     if source_media:  # the validated values only: text/image-path defaults would change price or be refused
         optional = {}
 
@@ -576,6 +602,9 @@ def _build_dynamic_video_schema() -> dict[str, Any]:
         if caps.get(caps_key):
             param["enum"] = list(caps[caps_key])
         properties[key] = param
+    if caps.get("aspect_ratio_follows_input"):
+        properties["aspect_ratio"].pop("default", None)
+        properties["aspect_ratio"]["description"] = "Output aspect ratio. Omit with image_url (the start image sets it) or to let the model decide with reference_video_urls; otherwise 16:9."
     _widen_resolution_for_media(properties["resolution"], caps)
     for flag, key, param in _CAPABILITY_PARAMS:
         if caps.get(flag):

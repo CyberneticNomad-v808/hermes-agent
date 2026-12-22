@@ -20,7 +20,7 @@ The `video_generate` tool selects an operation from the media you provide:
 - **Image-to-video** — call with `prompt` + `image_url`. The provider routes to its image-to-video endpoint.
 
 - **Reference-to-video** — supply one or more reference lists. Unlike a first frame, these can guide identity, style, motion, or sound without fixing the opening composition.
-- **Edit or extend** — pass `video_url` with `model_options.operation` on supported families. Seedance 2.5 instead uses a reference clip and `model_options.task` (see below).
+- **Edit or extend** — pass `video_url` with `model_options.operation` on supported families. Seedance 2.5 and 2.6 instead use a reference clip and `model_options.task` (see below).
 - **Talking avatar** — pass an image and a speech track on an avatar model.
 
 ## How discovery works
@@ -193,6 +193,10 @@ The provider's `capabilities()` advertises which of these are honored. The agent
 
 By default, local image paths never reach your `generate()`: the tool layer reads them through Hermes' guarded resolver and passes `data:image/...;base64,...` URLs (HTTPS URLs and existing `data:` URLs arrive unchanged). If your API caps the request body, return `"max_inline_image_chars": N` from `capabilities()` and the tool layer downscales inlined images until they fit N characters in total; without it, images are sent at full size. A provider that handles local files itself (FAL uploads them to fal's CDN through the Nous tool gateway) returns `"accepts_local_image_paths": True` and receives the paths unchanged. Shared helper for any FAL input: `tools.fal_media_inputs.prepare_media_input(value, kind="image"|"video"|"audio", managed=...)`. It type-checks the file's content and names uploads neutrally. For a job with several inputs, `prepare_media_batch([(value, kind), ...], managed=...)` validates all of them, of any mix of kinds, before uploading any, and stages each one in an anonymous temporary file so only one input is in memory at a time. Gateway uploads are public to anyone with the link for 24 hours. Callers that use the provider directly, such as the media studio, may pass local paths too.
 
+Return `"aspect_ratio_follows_input": True` when a start image sets your model's framing, or the model picks a ratio itself beside a reference clip. `generate()` then receives no `aspect_ratio` when the caller omits it, rather than the tool's 16:9 default.
+
+Return `"strict_duration": True` to have `video_generate` refuse a duration that is not a whole number of seconds within `min_duration`–`max_duration`, and any seed, audio, upscale or text setting it cannot read (including an empty string), instead of adjusting or dropping it.
+
 Advertise the end frame and camera moves with `"supports_end_image": True` and `"camera_motions": [...]`, and reference lists with `"max_reference_images"`, `"max_reference_videos"` and `"max_reference_audios"` (0 or absent = not taken) in `capabilities()`. Repeat them per model in `list_models()` entries when support differs by model, as callers like the media studio read those. `video_generate` refuses an input the configured model does not advertise, or a list longer than its limit, before calling `generate()`; a provider that still receives one it cannot honour returns an error instead of dropping it. Reference videos and audio reach `generate()` as given (HTTPS URL, `data:` URL or a local path, which the tool layer confines under a sandboxed terminal backend), so a provider advertising them resolves local files itself.
 
 ### Reference-to-video on FAL
@@ -201,7 +205,7 @@ Both direct FAL and Nous pass native reference fields to the selected endpoint. 
 
 | Family | Images / video clips / audio clips | Constraints |
 |---|---|---|
-| `seedance-2.5` | 30 / 10 / 10 | 50 files total; reference video is billed alongside output |
+| `seedance-2.5`, `seedance-2.6` | 30 / 10 / 10 | 50 files total; audio alone is allowed; reference video is billed alongside output |
 | `seedance-2.0`, `seedance-2.0-mini`, `seedance-2.0-fast` | 9 / 3 / 3 | 12 total; audio needs an image or video |
 | `wan-3.0`, `wan-3.0-prime` | 10 / 5 / 5 | |
 | `wan-2.6` | 0 / 3 / 0 | At least one video; 5 or 10 s |
@@ -217,7 +221,7 @@ Both direct FAL and Nous pass native reference fields to the selected endpoint. 
 
 Use local files, data URLs or fetchable HTTPS URLs. Local files are staged together before upload; uploaded media can be accessible by link. Remote URLs pass through to the vendor. Media format, combined duration and size limits still apply. Do not combine ordinary references with a start frame, end frame or camera preset.
 
-#### Swap an object in a clip (Seedance 2.5)
+#### Swap a person or object in a clip (Seedance 2.5 and 2.6)
 
 ```json
 {
@@ -229,9 +233,9 @@ Use local files, data URLs or fetchable HTTPS URLs. Local files are staged toget
 }
 ```
 
-`editing` follows the source framing and duration. Use `extension` to continue a clip, `reference` for visual guidance, or `auto` for model selection of the task. Ordinary reference clips are MP4/MOV, 1.8–30.2 s each, up to 200 MB each and 30.2 s combined. A single extension source may run up to 120 s; only the last 30.2 s guide generation. Both input and output video count toward the charge. [Current limits and pricing](https://fal.ai/models/bytedance/seedance-2.5/reference-to-video/api).
+`editing` follows the source framing and duration. Use `extension` to continue a clip, `reference` for visual guidance, or `auto` for model selection of the task. Ordinary reference clips are MP4/MOV, 1.8–30.2 s each, up to 200 MB each and 30.2 s combined. A single extension source may run up to 120 s; only the last 30.2 s guide generation. Both input and output video count toward the charge. Current limits and pricing: [2.5](https://fal.ai/models/bytedance/seedance-2.5/reference-to-video/api), [2.6](https://fal.ai/models/bytedance/seedance-2.6/reference-to-video/api).
 
-For Seedance 2.5 `draft` omit resolution or specify 480p. Omit duration for editing and aspect ratio for both editing and extension. `codec`, `output_format` and `bitrate_mode` select the encoding. When available, the result includes `last_frame_url`, `draft_id` and `seed`.
+For Seedance 2.5 `draft` omit resolution or specify 480p. Seedance 2.6 runs at 720p, 1080p or 4k and has no drafts. It refuses a setting it cannot run as given (480p, 45 seconds, a seed without references) rather than adjusting it. Its `aspect_ratio` also takes `auto`; a start image always sets the framing, and with ordinary reference clips an omitted ratio means `auto`: the model decides, which may not match the clip. Omit duration for editing and aspect ratio for both editing and extension. `codec`, `output_format` and `bitrate_mode` select the encoding. When available, the result includes `last_frame_url`, `draft_id` and `seed`.
 
 #### Reuse a character and direct the shots (Kling O3)
 

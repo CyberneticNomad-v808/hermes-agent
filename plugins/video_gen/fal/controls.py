@@ -6,7 +6,7 @@ from typing import Any
 from . import creative
 
 
-_SEEDANCE = {"seedance-2.0", "seedance-2.0-fast", "seedance-2.0-mini", "seedance-2.5"}
+_SEEDANCE = {"seedance-2.0", "seedance-2.0-fast", "seedance-2.0-mini", "seedance-2.5", "seedance-2.6"}
 
 
 def _choice(*values: str) -> dict[str, Any]:
@@ -19,15 +19,16 @@ def properties(family_id: str) -> dict[str, Any]:
         props.update(codec=_choice("auto", "H264", "H265"), return_last_frame={"type": "boolean"})
         if family_id != "seedance-2.0-mini":
             props["bitrate_mode"] = _choice("standard", "high")
-    if family_id == "seedance-2.5":
+    if family_id in ("seedance-2.5", "seedance-2.6"):
         props.update(
             task={**_choice("auto", "reference", "editing", "extension"), "description": (
                 "References only. For swaps use editing with @Video1 and @Image1. Editing follows source length; "
                 "extension continues a clip. Input and output video are billed.")},
             output_format=_choice("mp4", "mov"),
-            draft={"type": "boolean", "description": "480p preview; omit resolution."},
             seed={"type": "integer", "description": "Reference jobs only."},
         )
+    if family_id == "seedance-2.5":  # 2.6 has no 480p tier, so no drafts
+        props["draft"] = {"type": "boolean", "description": "480p preview; omit resolution."}
     if family_id == "flux-3":
         props["frame_indices"] = {"type": "array", "items": {"type": "integer", "minimum": 0}, "minItems": 1,
                                   "maxItems": 10, "description": "One distinct position per reference image, 24 fps. Pass duration."}
@@ -39,7 +40,36 @@ def capabilities(family_id: str) -> dict[str, Any]:
     caps: dict[str, Any] = {"model_options": props} if props else {}
     if family_id == "flux-3":
         caps.update(description_notes=["For keyframes pair reference_image_urls with model_options.frame_indices."])
+    if family_id == "seedance-2.6":
+        caps.update(description_notes=["With image_url the clip takes the image's framing; aspect_ratio applies to text and reference jobs."])
     return caps
+
+
+def strict_error(family_id: str, family: dict[str, Any], modality: str, *, duration: Any, aspect_ratio: Any, resolution: Any,
+                 negative_prompt: Any, audio: Any, seed: Any, upscale: Any, model_options: dict[str, Any]) -> str | None:
+    """Why a ``strict`` family cannot run these settings exactly as given (None when it can, or the family is not strict)."""
+    if not family.get("strict"):
+        return None
+    lo, hi = family["durations"]
+    if duration is not None and (type(duration) is not int or not lo <= duration <= hi):
+        return f"{family_id} takes a whole-second duration from {lo} to {hi}, not {duration!r}."
+    tier = (family.get("resolution_aliases") or {}).get((resolution or "").lower(), resolution)
+    aspects = ("auto",) if modality == "image" and "aspect_ratio" in family.get("image_drop_keys", ()) else family["aspect_ratios"]
+    for name, value, choices in (("resolution", tier, family["resolutions"]), ("aspect_ratio", aspect_ratio, aspects)):
+        if value is not None and value not in choices:
+            where = " with image_url (the clip takes the image's framing)" if choices == ("auto",) else ""
+            return f"{family_id} takes {name} {', '.join(choices)}{where}, not {value!r}."
+    for name, value in (("audio", audio), ("upscale", upscale)):
+        if value is not None and type(value) is not bool:
+            return f"{family_id}: {name} must be true or false, not {value!r}."
+    if negative_prompt and not family["negative"]:
+        return f"{family_id} does not take negative_prompt. Leave it out."
+    if seed is not None and modality != "reference" and not family["seed"]:
+        return f"{family_id} takes seed only with reference inputs. Leave it out."
+    if seed is not None and (type(seed) is not int or model_options.get("seed", seed) != seed):
+        return f"{family_id}: seed must be one whole number, not {seed!r}" + (
+            f" with model_options.seed {model_options['seed']!r}." if "seed" in model_options else ".")
+    return None
 
 
 def _validate_frames(indices: Any, refs: dict, duration: int | None) -> None:

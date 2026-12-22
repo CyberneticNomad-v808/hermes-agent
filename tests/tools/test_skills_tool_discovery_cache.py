@@ -87,10 +87,13 @@ def test_a_scan_the_host_cut_short_is_not_kept(tmp_path, monkeypatch, fails):
 
     def walking(top, **kw):
         for row in walk(top, **kw):
+            row[1].sort(reverse=True)  # visit the unreadable sibling first
             if broken[0] and fails == "walk" and row[0].startswith(lost):
                 if kw.get("onerror"):
                     kw["onerror"](refused)
-                return
+                # os.walk skips this subtree, not the remaining siblings.
+                row[1].clear()
+                continue
             yield row
 
     monkeypatch.setattr(st, "_read_skill_text", reading)

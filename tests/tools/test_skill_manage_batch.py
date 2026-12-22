@@ -202,6 +202,41 @@ class TestSkillManageBatch(unittest.TestCase):
                 self.assertFalse((folder / "SKILL.md").exists())
                 self.assertEqual(sibling.read_bytes(), b"keep")
 
+    def test_batch_create_does_not_claim_another_writers_file(self):
+        from pathlib import Path
+
+        folder = Path(self.home) / "skills" / "fresh"
+        target = folder / "references" / "a.md"
+        dispatch = self.smt._skill_manage_from
+
+        def concurrent_write(payload, **kwargs):
+            if payload["action"] == "write_file":
+                target.parent.mkdir()
+                target.write_bytes(b"independent")
+            return dispatch(payload, **kwargs)
+
+        with patch.object(self.smt, "_skill_manage_from", concurrent_write):
+            result = self._call("fresh", [
+                {"action": "create", "content": SK.format(n="fresh")},
+                {"action": "write_file", "file_path": "references/a.md", "file_content": "batch"},
+                {"action": "patch", "old_string": "absent", "new_string": "no"},
+            ])
+        self.assertEqual(target.read_bytes(), b"independent")
+        self.assertFalse((folder / "SKILL.md").exists())
+        self.assertEqual(result["failed_index"], 1)
+
+        # A blocked scan can remove an adopted directory before rollback sees it.
+        os.mkdir(os.path.join(self.home, "skills", "blocked"))
+        with patch.object(self.smt, "_security_scan_skill", side_effect=[None, "blocked"]):
+            result = self._call("fresh", [
+                {"name": "second", "action": "create", "content": SK.format(n="second")},
+                {"name": "blocked", "action": "create", "content": SK.format(n="blocked")},
+            ])
+        self.assertEqual(result["failed_index"], 1)
+        self.assertIn("all touched skills rolled back", result["error"])
+        self.assertFalse(os.path.exists(os.path.join(self.home, "skills", "blocked")))
+        self.assertFalse(os.path.exists(os.path.join(self.home, "skills", "second")))
+
     def test_operation_exception_rolls_back_creation(self):
         from tools import skill_ledger, skill_usage
 

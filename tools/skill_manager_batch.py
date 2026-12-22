@@ -4,6 +4,7 @@ through ``tools.skill_manager_tool`` so that module owns it."""
 
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
+from dataclasses import dataclass, field
 from hermes_cli.skill_catalog import provenance
 from hermes_constants import mkdir_under_hermes_home
 from tools.skill_usage import skill_file_lock
@@ -186,12 +187,14 @@ def _restore_external_bytes(external) -> None:
         atomic_write_bytes(real, data, preserve_owner=True)
 
 
-def _remove_created(post_dir, written):
-    # Creating a skill never gives the batch ownership of later sibling files,
-    # even if the directory itself did not exist at the start of the batch.
-    for rel in ("SKILL.md", *written):
-        target = post_dir / rel
-        target.unlink(missing_ok=True)
+def _remove_created(post_dir, versions):
+    for target, expected in versions.items():
+        if not target.is_relative_to(post_dir) or expected is None:
+            continue
+        actual = _file_version(target)
+        if actual is None or actual != expected:
+            continue  # Already removed, or another writer has since replaced it.
+        target.unlink()
         for parent in target.parents:
             if parent == post_dir or not parent.is_relative_to(post_dir):
                 break
@@ -252,35 +255,60 @@ def _provider_changed(before, directory):
     return data != before[0] or (before[1] is not None and inode != before[1])
 
 
-_batch_writes: ContextVar[list[tuple[Path, str, str]] | None] = ContextVar("skill_batch_writes", default=None)
+def _file_version(path):
+    try:
+        s = path.lstat()
+    except FileNotFoundError:
+        return None
+    return s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns
+
+
+@dataclass
+class _BatchWrites:
+    events: list = field(default_factory=list)
+    created: dict = field(default_factory=dict)
+    versions: dict = field(default_factory=dict)
+
+
+_batch_writes: ContextVar[_BatchWrites | None] = ContextVar("skill_batch_writes", default=None)
 
 
 @contextmanager
-def _batch_write_parents(skill_dir: Path, target: Path):
-    # A failed first support-file write must not leave empty parents blocking a retry.
-    if _batch_writes.get() is None:
-        mkdir_under_hermes_home(target.parent)
+def _batch_mutation(directory: Path, target: Path, action: str, label: str):
+    """Under the catalog lock, reject edits to files another writer introduced."""
+    writes = _batch_writes.get()
+    if writes is None:
+        if action != "remove_file":
+            mkdir_under_hermes_home(target.parent)
         yield
         return
+    if action == "create":
+        writes.created[directory] = _provider_claim(directory)
+    if directory in writes.created:
+        if (_provider_changed(writes.created[directory], directory)
+                or _file_version(target) != writes.versions.get(target)):
+            raise OSError(f"Concurrent change to {label}; refusing to overwrite it")
     missing = []
     for parent in target.parents:
-        if parent == skill_dir or not parent.is_relative_to(skill_dir) or parent.exists():
+        if parent == directory or not parent.is_relative_to(directory) or parent.exists():
             break
         missing.append(parent)
     try:
-        mkdir_under_hermes_home(target.parent)
-        yield
+        if action != "remove_file":
+            mkdir_under_hermes_home(target.parent)
+        # A fallback copy can fail after modifying bytes. Keep the observed
+        # version even on exceptional exit, before releasing the lock.
+        writes.events.append((directory, action, label))
+        try:
+            yield
+        finally:
+            if directory in writes.created:
+                writes.versions[target] = _file_version(target)
     except BaseException:
         for parent in missing:
             with suppress(OSError):
                 parent.rmdir()
         raise
-
-
-def _record_batch_write(directory, action, label):
-    # Record the destination before scans, ledger preparation or result formatting can fail.
-    if (writes := _batch_writes.get()) is not None:
-        writes.append((directory, action, label))
 
 
 def _rollback_writes(snapshots, writes, claims):
@@ -289,19 +317,19 @@ def _rollback_writes(snapshots, writes, claims):
     owners = {claim[0]: name for name, claim in claims.items()}
     applied = []
     skipped = []
-    for directory, action, label in writes:
+    for directory, action, label in writes.events:
         owner = owners.get(directory)
         if owner is None:
             skipped.append(f"ROLLBACK SKIPPED for unclaimed directory {directory}")
             continue
         applied.append({"name": owner, "action": action, "file_path": None if label == "SKILL.md" else label})
-    note, failed = _rollback(snapshots, applied, claims)
+    note, failed = _rollback(snapshots, applied, claims, writes)
     if skipped:
         return "; ".join(skipped + ([note] if failed else [])), True
     return note, failed
 
 
-def _rollback(snapshots, results, claims):
+def _rollback(snapshots, results, claims, writes):
     """Undo only operations applied to the exact claimed path, never a fresh name lookup."""
     notes = []
     # A bare and category-qualified name may identify one directory. Restore it once,
@@ -318,12 +346,13 @@ def _rollback(snapshots, results, claims):
                 restored = pre_dir == directory and _restore_existing(
                     directory, claim, snap, external if _wrote_skill_md(applied) else None)
             elif any(r["action"] == "create" for r in applied):
-                written = [posixpath.normpath(r["file_path"].lstrip("/")) for r in applied
-                           if r["action"] == "write_file" and r["file_path"]]
                 with skill_file_lock(provenance.lock_path()):
-                    restored = not _provider_changed(claim, directory)
+                    # A blocked scan may already have removed the adopted directory.
+                    if not os.path.lexists(directory):
+                        continue  # A blocked scan already removed the adopted directory.
+                    restored = not _provider_changed(writes.created[directory], directory)
                     if restored:
-                        _remove_created(directory, written)
+                        _remove_created(directory, writes.versions)
             else:
                 restored = False
             if not restored:
@@ -429,7 +458,7 @@ def _skill_manage_batch(operations, default_name: str | None = None, task_id: st
         results = []
         pending = []
 
-        writes = []
+        writes = _BatchWrites()
         write_token = _batch_writes.set(writes)
         # None while applying operations; retain recovery copies if rollback itself is interrupted.
         rollback_failed = None

@@ -6,7 +6,7 @@ import { useEffect, useRef, useState } from 'react'
 
 import type { CompletionItem } from '../app/interfaces.js'
 import { findSlashCommand } from '../app/slash/registry.js'
-import { $slashCatalog } from '../app/slashCatalog.js'
+import { $slashCatalog, retryIncompleteSlashCatalog } from '../app/slashCatalog.js'
 import { isRetiredSlashCommand, tuiOffersSlashCommand } from '../app/slashOffer.js'
 import { getUiState, sessionCwd } from '../app/uiStore.js'
 import type { GatewayClient } from '../gatewayClient.js'
@@ -124,6 +124,7 @@ export function useCompletion(input: string, blocked: boolean, gw: GatewayClient
   const [compIdx, setCompIdx] = useState(0)
   const [compReplace, setCompReplace] = useState(0)
   const ref = useRef('')
+  const slashOpen = useRef(false)
 
   useEffect(() => {
     const clear = () => {
@@ -139,13 +140,21 @@ export function useCompletion(input: string, blocked: boolean, gw: GatewayClient
       return
     }
 
+    const request = completionRequestForInput(input)
+    const slashMenu = request?.method === 'complete.slash'
+
+    if (slashMenu && !slashOpen.current) {
+      retryIncompleteSlashCatalog()
+    }
+
+    // Typing on through `/model` or `/etc/hosts` shows no menu, but erasing back is not a new opening.
+    slashOpen.current = slashMenu || (slashOpen.current && input.startsWith('/'))
+
     if (input === ref.current) {
       return
     }
 
     ref.current = input
-
-    const request = completionRequestForInput(input)
 
     if (!request) {
       clear()

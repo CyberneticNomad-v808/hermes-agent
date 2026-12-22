@@ -1,7 +1,6 @@
 import type { ReloadMcpResult } from '@hermes/shared/gateway-events'
 import type {
   BrowserManageResponse,
-  CommandsCatalogResponse,
   DelegationPauseResponse,
   ProcessStopResponse,
   ReloadEnvResponse,
@@ -19,6 +18,7 @@ import { appendTranscriptMessage } from '../../../lib/messages.js'
 import type { PanelSection } from '../../../types.js'
 import { applyDelegationStatus, getDelegationState } from '../../delegationStore.js'
 import { patchOverlayState } from '../../overlayStore.js'
+import { loadSlashCatalog } from '../../slashCatalog.js'
 import { getSpawnHistory, pushDiskSnapshot, setDiffPair, type SpawnSnapshot } from '../../spawnHistoryStore.js'
 import { turnController } from '../../turnController.js'
 import { noSkillsInstalled } from '../../userMessages.js'
@@ -116,26 +116,7 @@ function reloadSkills(ctx: SlashRunCtx): void {
           r.output || t('slashCmd.ops.reloadSkills.reloaded'),
           t('slashCmd.ops.reloadSkills.pageTitle')
         )
-        ctx.gateway
-          .rpc<CommandsCatalogResponse>('commands.catalog', params)
-          .then(
-            ctx.guarded<CommandsCatalogResponse>(catalog => {
-              if (!catalog?.pairs) {
-                return
-              }
-
-              ctx.local.setCatalog({
-                canon: (catalog.canon ?? {}) as Record<string, string>,
-                categories: catalog.categories ?? [],
-                commands: catalog.commands ?? {},
-                pairs: catalog.pairs as [string, string][],
-                retired: catalog.retired ?? {},
-                skillCount: (catalog.skill_count ?? 0) as number,
-                sub: (catalog.sub ?? {}) as Record<string, string[]>
-              })
-            })
-          )
-          .catch(() => {})
+        void loadSlashCatalog(ctx.gateway.rpc, ctx.sid, ctx.local.setCatalog)
       })
     )
     .catch(ctx.guardedErr)

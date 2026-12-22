@@ -63,12 +63,13 @@ def _carried_ids(active: Sequence[_StoredRow], carried: Sequence[HeldMessage]) -
     return list(dict.fromkeys(resolved))
 
 
-def _matching_active_ids(active: Sequence[_StoredRow], held: HeldMessage) -> list[int]:
-    """Active rows whose stored role and content equal the held text (``SessionCoverageMixin._matching_active_ids``); a non-text held message matches nothing."""
+def _matching_active_ids(active: Sequence[_StoredRow], held: HeldMessage, floor: Optional[int] = None) -> list[int]:
+    """Active rows whose stored role and content equal the held text (``SessionCoverageMixin._matching_active_ids``), only at or below ``floor`` when one is given; a non-text held message matches nothing."""
     if not isinstance(held.content, str):
         return []
     stored = policy.loaded_view(held.role, held.content)
-    return [row.id for row in active if row.message.role == held.role and row.message.content == stored]
+    return [row.id for row in active if row.message.role == held.role and row.message.content == stored
+            and (floor is None or row.id <= floor)]
 
 
 def _held_row_matches(rows: Sequence[_StoredRow], held: HeldMessage, claimed: set[int], floor: Optional[int],
@@ -88,8 +89,8 @@ def _held_row_matches(rows: Sequence[_StoredRow], held: HeldMessage, claimed: se
                 raise HeldRowRewritten(session_id)
             return []
     by_id = {row.id: row for row in active}
-    text = [row_id for row_id in _matching_active_ids(active, held) if (floor is None or row_id <= floor)
-            and (held.db_row_snapshot is None or held.db_row_snapshot == _row_snapshot(by_id[row_id].message))]
+    text = [row_id for row_id in _matching_active_ids(active, held, floor)
+            if held.db_row_snapshot is None or held.db_row_snapshot == _row_snapshot(by_id[row_id].message)]
     if held.db_row_snapshot is not None and not text:
         # The load may have rewritten the text: the snapshot alone names the row, or the version is gone.
         versions = [row for row in rows if row.message.role == held.role and _row_snapshot(row.message) == held.db_row_snapshot]

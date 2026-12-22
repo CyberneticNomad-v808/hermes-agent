@@ -97,8 +97,12 @@ def test_stale_micro_compaction_over_the_wire_is_discarded_and_the_next_flush_ke
     result = cc._splice_micro_compact_result(held, 1, 2)
     assert cc._sync_micro_compact_to_db(result, held=held, start_watermark=watermark) is False
     assert store.failure is None and not store.journal['pending']
-    agent = SessionPersistenceMixin()
-    agent._session_db, agent.session_id, agent._session_db_created = store, 'owned', True
+    class WorkerAgent(SessionPersistenceMixin):
+        _session_db = store
+        session_id = 'owned'
+        _session_db_created = True
+
+    agent = WorkerAgent()
     agent._flush_messages_to_session_db_unlocked(held, held)
     assert [m['content'] for m in store.get_messages_as_conversation('owned')] == ['winner']
 
@@ -112,7 +116,7 @@ def test_stale_proactive_prune_over_the_wire_skips_and_leaves_the_store_writable
     monkeypatch.setenv('HERMES_HOME', str(tmp_path))
     persistence, store = worker
     _owner_wire(persistence, store)
-    rows = [{'role': 'user', 'content': 'read them'}]
+    rows: list[dict] = [{'role': 'user', 'content': 'read them'}]
     for i in range(8):
         call = {'id': f'call_{i}', 'type': 'function', 'function': {'name': 'read_file', 'arguments': json.dumps({'path': f'f{i}'})}}
         rows += [{'role': 'assistant', 'content': '', 'tool_calls': [call]},

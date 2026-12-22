@@ -176,15 +176,31 @@ class TestSkillManageBatch(unittest.TestCase):
                 self.assertEqual(skill_ledger.list_entries("fresh"), [])
 
     def test_failed_batch_groups_writes_by_actual_directory(self):
-        folder = os.path.join(self.home, "skills", "cat", "fresh")
-        os.makedirs(folder)
-        result = self._call("display", [
-            {"action": "create", "name": "fresh", "category": "cat", "content": SK.format(n="display")},
-            {"action": "write_file", "file_path": "references/a.md", "file_content": "a"},
-            {"action": "patch", "old_string": "absent", "new_string": "no"},
-        ])
-        self.assertEqual(result["failed_index"], 2)
-        self.assertFalse(os.path.exists(os.path.join(folder, "references", "a.md")))
+        from pathlib import Path
+
+        dispatch = self.smt._skill_manage_from
+
+        def add_sibling(payload, **kwargs):
+            if payload["action"] == "patch":
+                sibling.write_bytes(b"keep")
+            return dispatch(payload, **kwargs)
+
+        for name, alias, adopted in [("fresh", "display", True), ("other", "cat/other", True),
+                                     ("new", "cat/new", False)]:
+            folder = Path(self.home) / "skills" / "cat" / name
+            if adopted:
+                folder.mkdir(parents=True)
+            sibling = folder / "foreign"
+            with self.subTest(alias=alias), patch.object(self.smt, "_skill_manage_from", add_sibling):
+                result = self._call(alias, [
+                    {"action": "create", "name": name, "category": "cat", "content": SK.format(n=alias.split("/")[-1])},
+                    {"action": "write_file", "file_path": "references/a.md", "file_content": "a"},
+                    {"action": "patch", "old_string": "absent", "new_string": "no"},
+                ])
+                self.assertEqual(result["failed_index"], 2)
+                self.assertFalse((folder / "references/a.md").exists())
+                self.assertFalse((folder / "SKILL.md").exists())
+                self.assertEqual(sibling.read_bytes(), b"keep")
 
     def test_operation_exception_rolls_back_creation(self):
         from tools import skill_ledger, skill_usage

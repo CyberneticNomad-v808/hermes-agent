@@ -2,9 +2,10 @@
 (``skill_manage``/``_find_skill``/``_skill_gate_bypass``) is reached lazily
 through ``tools.skill_manager_tool`` so that module owns it."""
 
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from hermes_cli.skill_catalog import provenance
+from hermes_constants import mkdir_under_hermes_home
 from tools.skill_usage import skill_file_lock
 
 import json
@@ -143,13 +144,9 @@ def _validate_batch_ops(operations, default_name, tool_error):
     return names, None
 
 
-def _snapshot_skills(names, snap_root, find_skill, create_targets):
-    """Copy every touched skill aside. Returns (snapshots, None) or (None, error_text).
-
-    ``create_targets`` maps a name with no skill yet to the dir its ``create`` op will use.
-    An EMPTY pre-existing dir there has no SKILL.md to snapshot, yet create adopts it (see
-    ``_create_skill``): record that it pre-dated the batch so rollback never rmtree()s it."""
-    snapshots = {}  # skill name -> (pre_dir | None, snapshot_dir | None, dir_pre_existed, external | None)
+def _snapshot_skills(names, snap_root, find_skill):
+    """Copy every existing skill aside. New skills are undone by their write log."""
+    snapshots = {}
     for nm in dict.fromkeys(names):  # ordered unique
         pre = find_skill(nm)
         pre_dir = Path(pre["path"]) if pre else None
@@ -161,8 +158,7 @@ def _snapshot_skills(names, snap_root, find_skill, create_targets):
                 external = _external_skill_md_bytes(pre_dir)
             except Exception as exc:
                 return None, f"Could not snapshot '{nm}' for atomic batch: {exc}"
-        target = create_targets.get(nm) if pre is None else None
-        snapshots[nm] = (pre_dir, snap, target is not None and target.is_dir(), external)
+        snapshots[nm] = (pre_dir, snap, external)
     return snapshots, None
 
 
@@ -190,19 +186,12 @@ def _restore_external_bytes(external) -> None:
         atomic_write_bytes(real, data, preserve_owner=True)
 
 
-def _remove_created(post_dir, dir_pre_existed, written):
-    if not post_dir.is_dir():
-        return
-    if not dir_pre_existed:  # Batch created this skill: remove the partial result.
-        shutil.rmtree(post_dir)
-        return
-    # The dir predates the batch (adopted empty leftover): unlink exactly the files the
-    # batch wrote there, then rmdir() the now-empty dirs up to and including the skill dir.
-    # rmdir() fails on anything left, so a file that landed out-of-band survives.
+def _remove_created(post_dir, written):
+    # Creating a skill never gives the batch ownership of later sibling files,
+    # even if the directory itself did not exist at the start of the batch.
     for rel in ("SKILL.md", *written):
         target = post_dir / rel
-        with suppress(OSError):
-            target.unlink()
+        target.unlink(missing_ok=True)
         for parent in target.parents:
             if parent == post_dir or not parent.is_relative_to(post_dir):
                 break
@@ -266,6 +255,28 @@ def _provider_changed(before, directory):
 _batch_writes: ContextVar[list[tuple[Path, str, str]] | None] = ContextVar("skill_batch_writes", default=None)
 
 
+@contextmanager
+def _batch_write_parents(skill_dir: Path, target: Path):
+    # A failed first support-file write must not leave empty parents blocking a retry.
+    if _batch_writes.get() is None:
+        mkdir_under_hermes_home(target.parent)
+        yield
+        return
+    missing = []
+    for parent in target.parents:
+        if parent == skill_dir or not parent.is_relative_to(skill_dir) or parent.exists():
+            break
+        missing.append(parent)
+    try:
+        mkdir_under_hermes_home(target.parent)
+        yield
+    except BaseException:
+        for parent in missing:
+            with suppress(OSError):
+                parent.rmdir()
+        raise
+
+
 def _record_batch_write(directory, action, label):
     # Record the destination before scans, ledger preparation or result formatting can fail.
     if (writes := _batch_writes.get()) is not None:
@@ -300,7 +311,7 @@ def _rollback(snapshots, results, claims):
         by_target.setdefault(claims[result["name"]][2], []).append(result)
     for applied in by_target.values():
         nm = applied[0]["name"]
-        pre_dir, snap, dir_pre_existed, external = snapshots[nm]
+        pre_dir, snap, external = snapshots[nm]
         directory, claim, _ = claims[nm]
         try:
             if snap is not None:
@@ -312,7 +323,7 @@ def _rollback(snapshots, results, claims):
                 with skill_file_lock(provenance.lock_path()):
                     restored = not _provider_changed(claim, directory)
                     if restored:
-                        _remove_created(directory, dir_pre_existed, written)
+                        _remove_created(directory, written)
             else:
                 restored = False
             if not restored:
@@ -410,9 +421,7 @@ def _skill_manage_batch(operations, default_name: str | None = None, task_id: st
         except provenance.CatalogError as exc:
             return tool_error(str(exc), success=False)
         snap_root = Path(tempfile.mkdtemp(prefix="skill_batch_"))
-        create_targets = {names[i]: _smt._resolve_skill_dir(names[i], op.get("category"))
-                          for i, op in enumerate(operations) if op.get("action") == "create"}
-        snapshots, snap_err = _snapshot_skills(names, snap_root, _smt._find_skill, create_targets)
+        snapshots, snap_err = _snapshot_skills(names, snap_root, _smt._find_skill)
         if snap_err is not None:
             shutil.rmtree(snap_root, ignore_errors=True)
             return tool_error(snap_err, success=False)

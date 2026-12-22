@@ -12,7 +12,7 @@ from persistence.sqlite.conversation._store.messages import (
     _decode_content, _decode_display_metadata, _encode_content, _loaded_view_content, _row_identity, _serialized_message_row,
 )
 from persistence.sqlite.conversation._store.messages_sql import _parse_tool_calls
-from persistence.sqlite.conversation._store.rules import DB_ROW_SNAPSHOT
+from persistence.sqlite.conversation._store.rules import DB_ROW_SNAPSHOT, PRE_MERGE_CONTENT
 
 
 def _text_of(content: Any) -> str:
@@ -709,9 +709,11 @@ def _carried_tail_window(conn, session_id: str, compacted_messages: list[dict[st
 
 
 def _holds_version(row, message: dict[str, Any]) -> bool:
-    """Whether *message* is a copy of *row* as stored now: an equal payload, or a re-render (gateway timestamps,
-    a summary merged in) whose load-time snapshot still equals the row's version."""
-    return _same_payload(row, message) or _copy_of_current_row(row, message)
+    """Whether *message* is a copy of *row* as stored now: an equal payload, a re-render (gateway timestamps,
+    a summary merged in) whose load-time snapshot still equals the row's version, or a summary merge whose
+    pre-merge content is the row's payload (a load without snapshots)."""
+    return (_same_payload(row, message) or _copy_of_current_row(row, message)
+            or (PRE_MERGE_CONTENT in message and _same_payload(row, {**message, "content": message[PRE_MERGE_CONTENT]})))
 
 
 def _tail_originals(conn, covered_active: list[int], tail: list[dict[str, Any]], merged_away: set[int]) -> list[int]:

@@ -47,7 +47,7 @@ from ._store.messages import (
 from ._store.reply_delivery import pending_reply_holds, settle_reply_visibility
 from ._store.prune_rewrite import rewrite_pruned_rows, rewritten_held_row_ids
 from ._store.rewind import plan_user_turn_rewind, retain_refused_turn_for_display, rewind_user_turn
-from ._store.rules import DB_ROW_SNAPSHOT, RESTORED_FROM_STORE, SPILLOVER_SQL_FILTER, TOOL_WRITE_RETRY
+from ._store.rules import DB_ROW_SNAPSHOT, PRE_MERGE_CONTENT, RESTORED_FROM_STORE, SPILLOVER_SQL_FILTER, TOOL_WRITE_RETRY
 from ._store.search import SUPERSEDED_ORIGINAL_SQL, get_anchored_view
 from ._store.todo import get_latest_todo_result
 from ._store.tool_preview import get_display_message
@@ -123,6 +123,8 @@ def _message_dict(message: NewMessage) -> dict[str, Any]:
         msg["_row_id"] = int(message.repair_target)
     if message.db_row_snapshot is not None:
         msg[DB_ROW_SNAPSHOT] = message.db_row_snapshot
+    if message.pre_merge_content is not None:
+        msg[PRE_MERGE_CONTENT] = message.pre_merge_content
     if message.absorbed_message_uids:
         msg["_absorbed_message_uids"] = list(message.absorbed_message_uids)
     if message.tool_call_uids is not None:

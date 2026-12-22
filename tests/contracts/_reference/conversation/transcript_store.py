@@ -39,7 +39,7 @@ _REASONING_FIELDS = ("reasoning", "reasoning_content", *_SIDECARS)
 _METADATA_FIELDS = ("display_kind", "display_metadata", "api_content", "codex_reasoning_items", "platform_message_id")
 _IDENTITY_FIELDS = ("message_uid", "absorbed_message_uids", "tool_call_uids", "tool_call_uid")
 _LIVE_MISSING_METADATA = ("display_kind", "display_metadata")
-_UNOWNED_FIELDS = frozenset({"role", "timestamp", "repair_target", "db_row_snapshot", "data_use", "restored_from_store", "tool_write_retry", *_METADATA_FIELDS, *_IDENTITY_FIELDS})
+_UNOWNED_FIELDS = frozenset({"role", "timestamp", "repair_target", "db_row_snapshot", "data_use", "restored_from_store", "tool_write_retry", "pre_merge_content", *_METADATA_FIELDS, *_IDENTITY_FIELDS})
 _OWNED_FIELDS = tuple(f.name for f in fields(NewMessage) if f.name not in _UNOWNED_FIELDS)
 _PR_URL = re.compile("/pull/", re.IGNORECASE | re.ASCII)
 # Multimodal content is stored NUL-sentinel-prefixed, and SQL ``length()`` counts characters before the first NUL.
@@ -192,7 +192,7 @@ def _payload(message: NewMessage, *, keep_reasoning: bool = True) -> NewMessage:
     reasoning: dict[str, Any] = {name: None for name in _REASONING_FIELDS} if not keep_reasoning else {
         name: getattr(message, name) or None for name in _SIDECARS}
     return replace(message, content=_stored_content(message.content), display_metadata=metadata, data_use=(),
-                   repair_target=None, db_row_snapshot=None, restored_from_store=False, **reasoning)
+                   repair_target=None, db_row_snapshot=None, restored_from_store=False, pre_merge_content=None, **reasoning)
 
 
 def _sidecar_text(value: Any) -> Optional[str]:

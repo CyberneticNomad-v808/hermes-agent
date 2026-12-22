@@ -30,7 +30,10 @@ CANONICAL_ROW = "_canonical_row"
 RESTORED_FROM_STORE = "_restored_from_store"
 # Set beside it, on a batch row only, while the reserved tool-batch write it retries is unacknowledged.
 TOOL_WRITE_RETRY = "_tool_write_retry"
-REPAIR_BOOKKEEPING_FIELDS = frozenset({DB_ROW_SNAPSHOT, CANONICAL_ROW, RESTORED_FROM_STORE, TOOL_WRITE_RETRY})
+# A carried tail copy's content before the compressor merged a summary into it: the payload the stored row must still
+# hold for the copy to name it as its original when the load carried no row snapshot (row-addressed resume loads).
+PRE_MERGE_CONTENT = "_pre_merge_content"
+REPAIR_BOOKKEEPING_FIELDS = frozenset({DB_ROW_SNAPSHOT, CANONICAL_ROW, RESTORED_FROM_STORE, TOOL_WRITE_RETRY, PRE_MERGE_CONTENT})
 
 # The producing turn's token on a row the agent appends during that turn (in memory only): a flush collects the uid
 # of a row into ``_current_turn_uids`` only when it carries the current turn's token, never by position or text.

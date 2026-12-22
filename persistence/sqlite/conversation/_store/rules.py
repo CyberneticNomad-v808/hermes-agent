@@ -19,6 +19,7 @@ import math
 
 # Row snapshot and message uid keys, as agent.message_metadata defines them.
 DB_ROW_SNAPSHOT = "_db_row_snapshot"
+PRE_MERGE_CONTENT = "_pre_merge_content"
 
 
 CANONICAL_ROW = "_canonical_row"

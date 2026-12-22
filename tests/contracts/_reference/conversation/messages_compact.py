@@ -195,8 +195,11 @@ def _tail_originals(rows: Sequence[_StoredRow], covered_active: list[int], tail:
         return [int(i) for i in (m.repair_target, *m.absorbed_row_ids) if i is not None and int(i) > 0]
 
     def holds(row: _StoredRow, m: NewMessage, identity) -> bool:
-        # Its stored identity, or a re-render whose load-time snapshot still equals the row's version (``_holds_version``).
-        return _stored_identity(row) == identity or (m.db_row_snapshot is not None and m.db_row_snapshot == _row_snapshot(row.message))
+        # Its stored identity, a re-render whose load-time snapshot still equals the row's version, or a summary
+        # merge whose pre-merge content is the row's identity (``_holds_version``).
+        return (_stored_identity(row) == identity or (m.db_row_snapshot is not None and m.db_row_snapshot == _row_snapshot(row.message))
+                or (m.pre_merge_content is not None
+                    and _stored_identity(row) == row_identity(m.role, m.pre_merge_content, m.tool_call_id, m.tool_calls)))
 
     if merged_away or any(not ids(m) and (m.merged_durable_rows or m.unnamed_durable_rows) for m in tail):
         width = len(tail)

@@ -2,6 +2,7 @@
 tail are protected (iterative summaries, token-budget tail, tool-output pruning first, scaled budgets)."""
 
 import contextlib
+import copy
 import contextvars
 import hashlib
 import json
@@ -51,7 +52,7 @@ from agent.context_compressor_tail import (
 )
 from agent.context_compressor_telemetry import CompressionTelemetryMixin
 from agent.error_classifier import ClassifiedError, FailoverReason, classify_api_error
-from agent.message_metadata import data_use_requirement, stamp_data_use
+from agent.message_metadata import PRE_MERGE_CONTENT, data_use_requirement, stamp_data_use
 from agent.micro_compaction import MicroCompactionMixin
 from agent.prompt_builder import STEER_DISPLAY_KIND
 from agent.model_metadata import (
@@ -4743,6 +4744,9 @@ Write only the summary body. Do not include any preamble or prefix."""
     ) -> None:
         """Fold the summary into a carried tail row (in place) when no standalone role alternates."""
         old_content = msg.get("content", "")
+        # The stored row's payload this copy was taken from: compaction names the row it rewinds by that
+        # payload, never by finding the row's text inside the merged one (an in-place edit can shorten it).
+        msg[PRE_MERGE_CONTENT] = copy.deepcopy(old_content)
         if force_user_leading and summary_role == "user":
             # Anthropic/Bedrock: summary must lead the first visible message; the real request
             # follows the end marker.

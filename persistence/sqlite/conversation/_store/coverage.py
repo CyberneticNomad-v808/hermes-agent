@@ -419,6 +419,8 @@ def _held_row_matches(
                 return [row_id]
             if snapshot is not None:
                 return [row_id] if snapshot == transcript_row_snapshot(live[0]) else []
+            if row_id in _matching_active_ids(holder, conn, session_id, message, watermark):
+                return [row_id]
             return []
         if not live and any(not row["active"] for row in named):
             if (persisted or snapshot is not None) and any(not row["active"] and row["compacted"] for row in named):

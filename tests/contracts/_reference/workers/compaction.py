@@ -66,7 +66,8 @@ def _replacement(message: Mapping[str, Any]) -> NewMessage:
     """A compaction row as ``compact`` takes it: the written row with the alternation repair's markers."""
     markers = NewMessage.from_live(message)
     return replace(new_message(message), merged_durable_rows=markers.merged_durable_rows,
-                   unnamed_durable_rows=markers.unnamed_durable_rows, absorbed_row_ids=markers.absorbed_row_ids)
+                   unnamed_durable_rows=markers.unnamed_durable_rows, absorbed_row_ids=markers.absorbed_row_ids,
+                   pre_merge_content=markers.pre_merge_content)
 
 
 def _check_archive(step: Step, payload: dict[str, Any]) -> None:

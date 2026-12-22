@@ -83,7 +83,9 @@ def _held_row_matches(rows: Sequence[_StoredRow], held: HeldMessage, claimed: se
         if len(live) == 1:
             if live[0].id in claimed or _stored_identity(live[0]) == _held_identity(held):
                 return [live[0].id]
-            return [live[0].id] if held.db_row_snapshot is not None and held.db_row_snapshot == _row_snapshot(live[0].message) else []
+            if held.db_row_snapshot is not None:
+                return [live[0].id] if held.db_row_snapshot == _row_snapshot(live[0].message) else []
+            return [live[0].id] if live[0].id in _matching_active_ids(active, held, floor) else []
         if not live and any(row.visibility is not RowVisibility.ACTIVE for row in named):
             if from_storage and any(row.visibility is RowVisibility.COMPACTION_ARCHIVED for row in named):
                 raise HeldRowRewritten(session_id)

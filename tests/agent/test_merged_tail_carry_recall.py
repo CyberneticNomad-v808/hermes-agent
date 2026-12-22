@@ -45,3 +45,31 @@ def test_merged_tail_carry_rewinds_its_row_and_recall_finds_it_once(backend_name
         original = next(r for r in rows if r.content == "uniquetailkey latest ask")
         assert original.visibility.value == "rewound"
         assert len(store.search.search_messages("uniquetailkey", session_ids=["s"])) == 1
+
+
+def test_worker_handoff_preserves_pre_merge_content():
+    """Managed worker handoff rows must retain _pre_merge_content so the owner rewinds the original."""
+    from agent.runtime_session_compression import _handoff_rows
+
+    carry = {"role": "user", "content": "[CONTEXT COMPACTION] old\n\nask", "_pre_merge_content": "ask"}
+    assert _handoff_rows([carry])[0].get("_pre_merge_content") == "ask"
+
+
+@pytest.mark.parametrize("backend_name", sorted(_BACKEND_FACTORIES))
+def test_snapshotless_timestamped_prompt_archived_on_compaction(backend_name):
+    """A snapshot-less load (include_row_ids=False, repair_alternation=False) of a timestamped user prompt
+    still resolves its uid-named row during in-place compaction instead of leaving it active."""
+    with _BACKEND_FACTORIES[backend_name]() as backend:
+        store = backend.open(_SCOPES[0])
+        repo = store.messages
+        store.sessions.create(NewSession(session_id="ts", source="cli"))
+        repo.append("ts", NewMessage(role="user", content="[2026-12-22 10:00] summarize this prompt"))
+        repo.append("ts", NewMessage(role="assistant", content="done"))
+        held = [m.as_openai_message() for m in repo.read_conversation("ts")]
+        assert "_db_row_snapshot" not in held[0] and "message_uid" in held[0]
+        mark = int(repo.active_watermark("ts").last_active)
+        covered, unresolved = coverage_for_commit(None, "ts", held, persistence=store)
+        commit_compaction(None, store, "ts", [{"role": "user", "content": "[CONTEXT COMPACTION] summary"}],
+                          watermark=mark, tail_count=0, covered_ids=covered, unresolved_held=unresolved)
+        active = [r.content for r in repo.read_transcript("ts")]
+        assert active == ["[CONTEXT COMPACTION] summary"]

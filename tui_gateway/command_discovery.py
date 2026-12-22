@@ -247,7 +247,15 @@ class _CatalogCacheEntry:
     built_at: float
     degraded: bool = False
     build_seq: int = 0
-    retried_epoch: int | None = None  # the skills_epoch whose one retry is spent; a healthy build clears it
+    failed: tuple[str, ...] = ()  # the loaders whose error text is in the payload's diagnostics
+    retried_epoch: int = -1  # the skills_epoch whose one retry is spent; a healthy build clears it
+
+    def announced(self) -> tuple:
+        """What clients are told about when it changes: the menu and WHICH loaders failed. An error's
+        wording can differ on every attempt, and each announcement makes clients refetch and so retry."""
+        if not self.failed:
+            return self.payload, ()
+        return {**self.payload, "warning": "", "plugin_discovery_error": ""}, self.failed
 
 
 @dataclass(frozen=True)
@@ -388,7 +396,7 @@ def _store_catalog_entry_locked(scope_key: tuple, entry: _CatalogCacheEntry) -> 
     if current is not None and current.build_seq > entry.build_seq:
         return False  # a build that started later already published: never roll it back
     if current is not None and entry.degraded:
-        entry = replace(entry, retried_epoch=current.retried_epoch)
+        entry = replace(entry, retried_epoch=max(entry.retried_epoch, current.retried_epoch))
     _CATALOG_CACHE.pop(scope_key, None)
     _CATALOG_CACHE[scope_key] = entry
     while len(_CATALOG_CACHE) > _MAX_CATALOG_SCOPES:
@@ -401,24 +409,27 @@ def _store_catalog_entry(scope_key: tuple, entry: _CatalogCacheEntry) -> None:
         _store_catalog_entry_locked(scope_key, entry)
 
 
-def _build_command_catalog(load_cfg, module_loader) -> tuple[dict, bool]:
+def _build_command_catalog(load_cfg, module_loader) -> tuple[dict, bool, tuple[str, ...]]:
+    """``(payload, degraded, failed)``: ``failed`` names the loaders that raised; a skill lookup that
+    answered from its previous map is degraded without one."""
     cat = _Catalog()
     _catalog_registry(cat, module_loader)
     warning = plugin_error = ""
-    loader_failed = False
+    failed: list[str] = []
+    stale_skills = False
     skills: dict[str, dict] = {}
     # Each loader is a degrade boundary: user config, third-party plugin registration and skill
     # files can raise anything, and one failing source must never blank the whole palette.
     try:
         _catalog_quick_commands(cat, load_cfg)
     except Exception as e:
-        loader_failed = True
+        failed.append("quick_commands")
         logger.debug("quick_commands discovery failed", exc_info=True)
         warning = f"quick_commands discovery unavailable: {e}"
     try:
         _catalog_plugin_commands(cat, module_loader)
     except Exception as e:
-        loader_failed = True
+        failed.append("plugins")
         logger.debug("plugin command discovery failed", exc_info=True)
         plugin_error = str(e) or type(e).__name__
         warning = warning or f"plugin command discovery unavailable: {e}"
@@ -426,10 +437,10 @@ def _build_command_catalog(load_cfg, module_loader) -> tuple[dict, bool]:
         from agent.skill_commands import watch_scan_failures
         with watch_scan_failures() as failures:
             collision_note = _catalog_skills(cat, skills, module_loader)  # always runs: skills must list even when a loader failed
-        loader_failed = loader_failed or bool(failures)  # the previous map was served: not a fresh answer
+        stale_skills = bool(failures)  # the previous map was served: not a fresh answer
         warning = warning or collision_note
     except Exception as e:
-        loader_failed = True
+        failed.append("skills")
         logger.debug("skill discovery failed", exc_info=True)
         warning = f"skill discovery unavailable: {e}"
     payload = {
@@ -441,15 +452,16 @@ def _build_command_catalog(load_cfg, module_loader) -> tuple[dict, bool]:
         "plugin_commands": cat.plugin_commands, "plugin_busy_commands": cat.plugin_busy_commands,
         # ``/old`` -> rendered rename notice: clients answer these before alias or fuzzy matching.
         "retired": module_loader("hermes_cli.commands").retired_command_notices()}
-    return payload, loader_failed
+    return payload, stale_skills or bool(failed), tuple(failed)
 
 
 def _make_catalog_entry(
-    payload: dict, before: _CatalogScopeState, after: _CatalogScopeState, build_seq: int, *, degraded: bool = False,
+    built: tuple[dict, bool, tuple[str, ...]], before: _CatalogScopeState, after: _CatalogScopeState, build_seq: int,
 ) -> _CatalogCacheEntry:
     # Label with the registrations the build actually read: ``after`` only when nothing moved, or when
     # this build's own first discovery moved them; a reload racing the build keeps ``before``, so the
     # next lookup misses and rebuilds instead of serving the older plugin section under the new tag.
+    payload, degraded, failed = built
     tag = before.plugin_tag
     if tag is None or tag == after.plugin_tag or not tag[0]:
         tag = after.plugin_tag
@@ -457,6 +469,7 @@ def _make_catalog_entry(
         payload=payload, plugin_tag=tag, config_stamp=before.config_stamp,
         skill_sig=after.skill_sig, reload_gen=before.reload_gen,
         skills_epoch=before.skills_epoch, built_at=time.monotonic(), degraded=degraded, build_seq=build_seq,
+        failed=failed,
     )
 
 
@@ -470,19 +483,23 @@ def _disk_skill_sig_moved(entry: _CatalogCacheEntry) -> bool:
 
 
 def _schedule_catalog_refresh(
-    scope_key: tuple, stale_payload: dict, load_cfg, module_loader, on_refresh, *, retry: bool = False,
+    scope_key: tuple, held: _CatalogCacheEntry, load_cfg, module_loader, on_refresh, *, retry: bool = False,
 ) -> None:
     """Single-flight background rebuild for *scope_key* (caller must hold the active profile/cwd context).
+    ``held``: the entry clients were last told about; it also carries the spent retry, because the cached
+    entry can be evicted while this flight runs.
     ``retry``: rebuild a degraded entry once, after a pause; the watcher's notice is already spent, so
     nothing else would. A retry that fails too is the last until the next notice or healthy build."""
     with _CATALOG_LOCK:
         if scope_key in _CATALOG_INFLIGHT:
             return
+        cached = _CATALOG_CACHE.get(scope_key)
+        spent = max(held.retried_epoch, cached.retried_epoch if cached is not None else -1)
         if retry:
-            entry = _CATALOG_CACHE.get(scope_key)
-            if entry is None or not entry.degraded or entry.retried_epoch == _skills_changed_epoch:
+            if cached is None or not cached.degraded or spent == _skills_changed_epoch:
                 return
-            _CATALOG_CACHE[scope_key] = replace(entry, retried_epoch=_skills_changed_epoch)
+            spent = _skills_changed_epoch
+            _CATALOG_CACHE[scope_key] = replace(cached, retried_epoch=spent)
         _CATALOG_INFLIGHT.add(scope_key)
         cache_gen = _catalog_cache_gen
     from agent.memory_provider import spawn_context_thread
@@ -491,19 +508,21 @@ def _schedule_catalog_refresh(
         if retry:
             time.sleep(_CATALOG_RETRY_DELAY_S)
         notify = False
-        baseline = stale_payload  # the palette clients hold once this flight retires
+        baseline = replace(held, retried_epoch=spent)  # the palette clients hold once this flight retires
         with _CATALOG_LOCK:
             flight_epoch = _skills_changed_epoch
         try:
             build_seq = _next_build_seq()
             before = _catalog_scope_state(load_cfg, module_loader)
-            payload, loader_failed = _build_command_catalog(load_cfg, module_loader)
+            built = _build_command_catalog(load_cfg, module_loader)
             after = _catalog_scope_state(load_cfg, module_loader)
-            entry = _make_catalog_entry(payload, before, after, build_seq, degraded=loader_failed)
+            entry = _make_catalog_entry(built, before, after, build_seq)
+            if entry.degraded:
+                entry = replace(entry, retried_epoch=spent)
             with _CATALOG_LOCK:
                 if cache_gen == _catalog_cache_gen and _store_catalog_entry_locked(scope_key, entry):
-                    notify = payload != stale_payload
-                    baseline = payload if notify else stale_payload
+                    notify = entry.announced() != held.announced()
+                    baseline = entry
         except Exception:  # health: allow BLE001 -- background refresh must never crash the daemon or clobber cached data
             logger.debug("background command_catalog refresh failed", exc_info=True)
         finally:
@@ -542,7 +561,8 @@ def command_catalog(load_cfg=None, module_loader=import_module, scope=None, on_r
 
     Previously built scopes with an ``on_refresh`` callback are served stale-while-revalidate: a
     cached palette returns immediately while any stale or degraded scope rescans in a context-bound
-    background thread and invokes ``on_refresh`` if the rebuilt palette changed. Callers without
+    background thread and invokes ``on_refresh`` if the rebuilt palette or the set of failed loaders
+    changed (new wording of the same failure shows on the next fetch). Callers without
     ``on_refresh`` rebuild stale/degraded entries synchronously so they never receive an unnotified
     stale palette. Explicit reloads (``reload_skills`` / ``reload-plugins``) bypass stale entries
     immediately."""
@@ -565,17 +585,17 @@ def command_catalog(load_cfg=None, module_loader=import_module, scope=None, on_r
             if not stale:
                 return _copy_catalog(entry.payload)
             if on_refresh is not None and state.scope_key is not None:
-                _schedule_catalog_refresh(state.scope_key, entry.payload, load_cfg, module_loader, on_refresh)
+                _schedule_catalog_refresh(state.scope_key, entry, load_cfg, module_loader, on_refresh)
                 return _copy_catalog(entry.payload)
         build_seq = _next_build_seq()
-        payload, loader_failed = _build_command_catalog(load_cfg, module_loader)
+        built = _build_command_catalog(load_cfg, module_loader)
         if state.scope_key is not None:
-            _store_catalog_entry(state.scope_key, _make_catalog_entry(
-                payload, state, _catalog_scope_state(load_cfg, module_loader), build_seq, degraded=loader_failed))
-            if loader_failed and on_refresh is not None:
+            entry = _make_catalog_entry(built, state, _catalog_scope_state(load_cfg, module_loader), build_seq)
+            _store_catalog_entry(state.scope_key, entry)
+            if entry.degraded and on_refresh is not None:
                 with contextlib.suppress(Exception):  # the answer is built: a retry that cannot start must not lose it
-                    _schedule_catalog_refresh(state.scope_key, payload, load_cfg, module_loader, on_refresh, retry=True)
-        return _copy_catalog(payload)
+                    _schedule_catalog_refresh(state.scope_key, entry, load_cfg, module_loader, on_refresh, retry=True)
+        return _copy_catalog(built[0])
 
 
 def slash_completions(text: str = "", scope=None) -> dict:

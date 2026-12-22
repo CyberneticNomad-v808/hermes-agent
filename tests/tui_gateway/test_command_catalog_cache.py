@@ -30,9 +30,10 @@ def _clear_catalog_cache() -> None:
 
 
 def _drain_catalog_refreshes() -> None:
-    inflight = getattr(cd, "_CATALOG_INFLIGHT", None)
-    if inflight is not None:
-        wait_until(lambda: not inflight, what="background catalog refreshes drained")
+    """Wait for the threads, not ``_CATALOG_INFLIGHT``: a flight leaves that set before it chains its
+    retry and notifies clients, so an empty set can still be followed by a broadcast."""
+    wait_until(lambda: not any(t.name == "catalog-revalidate" for t in threading.enumerate()),
+               timeout=30, what="background catalog refreshes finished")
 
 
 @pytest.fixture()
@@ -421,3 +422,84 @@ def test_a_skill_read_that_keeps_failing_is_retried_once_per_notice(catalog_env,
             _drain_catalog_refreshes()
             assert len(built) == total
     assert events == [("skills.changed", {})]  # only the new warning, once
+
+
+def test_a_hundred_failing_scopes_each_get_one_retry_despite_cache_eviction(catalog_env, monkeypatch):
+    """The catalog cache holds fewer scopes than this: one evicted during its own retry pause must still
+    remember that its retry is spent, or the scopes keep evicting and retrying each other forever."""
+    from types import SimpleNamespace
+
+    scopes = 100
+    assert scopes > cd._MAX_CATALOG_SCOPES
+    parked, release, built = [], threading.Event(), []
+    build = cd._build_command_catalog
+
+    def pause(_seconds):
+        parked.append(1)
+        assert release.wait(timeout=30)
+
+    def broken(**_kwargs):
+        raise OSError("unreadable")
+
+    monkeypatch.setattr(cd, "time", SimpleNamespace(monotonic=cd.time.monotonic, sleep=pause))
+    monkeypatch.setattr(cd, "_build_command_catalog", lambda *a: built.append(1) or build(*a))
+    monkeypatch.setattr(st, "_skill_catalog", broken)
+    try:
+        for n in range(scopes):  # each config loader is its own cache scope
+            cd.command_catalog(load_cfg=lambda n=n: {"scope": n}, on_refresh=lambda: None)
+        wait_until(lambda: len(parked) == scopes, what="every scope waiting to retry")
+        assert len(cd._CATALOG_CACHE) == cd._MAX_CATALOG_SCOPES
+        release.set()
+        _drain_catalog_refreshes()
+        assert (len(built), len(parked)) == (2 * scopes, scopes)
+        assert len(cd._CATALOG_CACHE) == cd._MAX_CATALOG_SCOPES
+    finally:
+        release.set()
+        _clear_catalog_cache()  # ends a runaway retry chain
+
+
+def test_changing_error_text_does_not_loop_but_menu_and_failure_changes_are_announced(catalog_env, monkeypatch):
+    """A client refetches on every ``skills.changed``. An error message that differs on each attempt must not
+    turn that into a rebuild loop; a new skill, another failing source and recovery must still be announced."""
+    from hermes_cli import plugins
+
+    home, skills_dir, events = catalog_env
+    _write_skill(skills_dir, "alpha")
+    monkeypatch.setattr(cd, "_CATALOG_RETRY_DELAY_S", 0.0)
+    plugin_commands, broken, attempts = plugins.get_plugin_commands, [True], []
+
+    def flaky_commands():
+        if broken[0]:
+            attempts.append(1)
+            raise RuntimeError(f"attempt {len(attempts)}")
+        return plugin_commands()
+
+    def catalog():
+        reply = vars(server)["handle_request"]({"id": "1", "method": "commands.catalog", "params": {}})
+        _drain_catalog_refreshes()  # a refresh still running would announce the next edit before it is counted
+        return reply["result"]
+
+    def settle():
+        """Refetch once per broadcast, as clients do, until nothing is announced."""
+        start = seen = len(events)
+        for _ in range(10):
+            catalog()
+            if len(events) == seen:
+                return seen - start
+            seen = len(events)
+        raise AssertionError("clients and gateway keep refreshing each other")
+
+    monkeypatch.setattr(plugins, "get_plugin_commands", flaky_commands)
+    first = catalog()["plugin_discovery_error"]
+    assert first.startswith("attempt")
+    assert settle() == 0
+    assert catalog()["plugin_discovery_error"] != first  # a later fetch still shows the current text
+
+    _write_skill(skills_dir, "late")
+    cd.note_skills_changed()
+    assert settle() == 1 and "/late" in catalog()["skills"]
+    (home / "config.yaml").write_text("quick_commands:\n  typo:\n    type: [alias]\n", encoding="utf-8")
+    assert settle() >= 1 and "quick_commands" in catalog()["warning"]
+    (home / "config.yaml").write_text("display: {}\n", encoding="utf-8")
+    broken[0] = False
+    assert settle() >= 1 and catalog()["plugin_discovery_error"] == ""

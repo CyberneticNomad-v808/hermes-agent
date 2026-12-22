@@ -602,6 +602,35 @@ def _uncounted_merged_rows(tail: list[dict[str, Any]]) -> int:
         if isinstance(message, dict) and not isinstance(message.get("_row_id"), int))
 
 
+def _named_row_plan(
+    holder: StoreHolder, conn, session_id: str, compacted_messages: list[dict[str, Any]], unseen: list[int],
+    covered_active: list[int], carried_ids: list[int], tail_count: int, merged_away: set[int],
+) -> tuple[list[int], list[int]]:
+    """Return the unseen rows to clone and the original rows superseded by those copies or the retained tail."""
+    # An unseen row the compacted set already carries is superseded by that copy, not cloned (#137197).
+    carried_unseen, weak_claims = _carried_tail_ids(holder, conn, unseen, compacted_messages)
+    clone_ids = [row_id for row_id in unseen if row_id not in carried_unseen]
+    # A model switch is a singleton, not another user turn. Legacy clients can carry it without
+    # a row stamp. Never publish two pivots or infer ownership of the other surface's pivot by text.
+    if clone_ids and any(m.get("display_kind") == "model_switch" for m in compacted_messages):
+        if conn.execute(f"SELECT 1 FROM messages WHERE id IN ({_placeholders(clone_ids)}) "
+                        "AND display_kind = 'model_switch' LIMIT 1", clone_ids).fetchone():
+            from persistence.sqlite._state.errors import HeldRowRewrittenError
+            raise HeldRowRewrittenError(f"a model switch in session {session_id} cannot be reconciled")
+    tail_below = tail_count - _carried_tail_slots(carried_unseen, len(compacted_messages), tail_count)
+    rewind_ids = list(carried_ids)
+    if tail_below > 0:
+        first = len(compacted_messages) - int(tail_count)
+        carrying = set(carried_unseen.values())
+        rewind_ids += _tail_originals(conn, covered_active, [
+            message for index, message in enumerate(compacted_messages[first:], first) if index not in carrying],
+            merged_away)
+    # A weak claim (a rewritten carry naming the row) is archived as compacted history, never rewound out of display.
+    rewind_ids += [row_id for row_id in unseen if row_id not in weak_claims]
+    rewind_ids = list(dict.fromkeys(rewind_ids))
+    return clone_ids, rewind_ids
+
+
 def _tail_originals(conn, covered_active: list[int], tail: list[dict[str, Any]], merged_away: set[int]) -> list[int]:
     """The summarized rows the carried *tail* dicts are copies of, by each dict's own identity.
 

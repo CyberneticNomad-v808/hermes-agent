@@ -787,7 +787,7 @@ def _archive_named_rows(
     compacted transcript, then clone them so they stay live and searchable once each.
     """
     from persistence.sqlite.conversation._store.coverage import (
-        _carried_tail_ids, _carried_tail_slots, _resolve_carried_row_ids, _tail_originals,
+        _named_row_plan, _resolve_carried_row_ids,
     )
     active_ids = [int(row["id"]) for row in conn.execute(_ACTIVE_IDS_SQL, (session_id,)).fetchall()]
     covered_set = set(covered)
@@ -795,27 +795,8 @@ def _archive_named_rows(
     covered_set.update(carried_ids)
     unseen = [row_id for row_id in active_ids if row_id not in covered_set]
     covered_active = [row_id for row_id in active_ids if row_id in covered_set]
-    # An unseen row the compacted set already carries is superseded by that copy, not cloned (#137197).
-    carried_unseen, weak_claims = _carried_tail_ids(holder, conn, unseen, compacted_messages)
-    clone_ids = [row_id for row_id in unseen if row_id not in carried_unseen]
-    # A model switch is a singleton, not another user turn. Legacy clients can carry it without
-    # a row stamp. Never publish two pivots or infer ownership of the other surface's pivot by text.
-    if clone_ids and any(m.get("display_kind") == "model_switch" for m in compacted_messages):
-        if conn.execute(f"SELECT 1 FROM messages WHERE id IN ({_placeholders(clone_ids)}) "
-                        "AND display_kind = 'model_switch' LIMIT 1", clone_ids).fetchone():
-            from persistence.sqlite._state.errors import HeldRowRewrittenError
-            raise HeldRowRewrittenError(f"a model switch in session {session_id} cannot be reconciled")
-    tail_below = tail_count - _carried_tail_slots(carried_unseen, len(compacted_messages), tail_count)
-    rewind_ids = list(carried_ids)
-    if tail_below > 0:
-        first = len(compacted_messages) - int(tail_count)
-        carrying = set(carried_unseen.values())
-        rewind_ids += _tail_originals(conn, covered_active, [
-            message for index, message in enumerate(compacted_messages[first:], first) if index not in carrying],
-            merged_away)
-    # A weak claim (a rewritten carry naming the row) is archived as compacted history, never rewound out of display.
-    rewind_ids += [row_id for row_id in unseen if row_id not in weak_claims]
-    rewind_ids = list(dict.fromkeys(rewind_ids))
+    clone_ids, rewind_ids = _named_row_plan(
+        holder, conn, session_id, compacted_messages, unseen, covered_active, carried_ids, tail_count, merged_away)
     last_summarised_ts = _max_active_timestamp(conn, session_id, rewind_ids)
     _carry_uid_timestamps(holder, conn, session_id, compacted_messages, exclude_ids=clone_ids, replacements=replacements)
     if rewind_ids:

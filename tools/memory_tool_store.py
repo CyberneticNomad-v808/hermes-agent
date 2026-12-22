@@ -775,17 +775,33 @@ class MemoryStore:
     def _drift_backup(self, target: str, raw: str) -> str:
         """``.bak.<ts>[.<n>]`` snapshot of *raw* before a drift refusal or a delete that drops an
         oversized entry. Created exclusively: two snapshots in the same second never overwrite
-        each other, since a later delete's snapshot no longer holds what an earlier one removed."""
+        each other, since a later delete's snapshot no longer holds what an earlier one removed.
+        A retry over unchanged text reuses the snapshot that already holds it."""
         path = self._path_for(target)
         stem = path.suffix + f".bak.{int(time.time())}"
+        failed = str(path.with_suffix(stem)) + _BACKUP_FAILED
+        try:  # exact bytes: *raw* has lost any BOM and CRLF
+            data = path.read_bytes()
+            if data.decode("utf-8-sig").replace("\r\n", "\n").replace("\r", "\n") != raw:
+                return failed  # an outside writer changed the file after it was read
+        except (OSError, UnicodeDecodeError):
+            return failed
+        for old in path.parent.glob(f"{path.name}.bak.*"):
+            with suppress(OSError):
+                if not old.is_symlink() and old.read_bytes() == data:
+                    return str(old)
         n = 0
         while True:
             bak_path = path.with_suffix(stem + (f".{n}" if n else ""))
             try:
-                with open(bak_path, "x", encoding="utf-8") as fh:
-                    fh.write(raw)
+                with open(bak_path, "xb") as fh:
+                    fh.write(data)
+                    fh.flush()
+                    os.fsync(fh.fileno())  # on disk before the caller drops the text
                 return str(bak_path)
             except FileExistsError:
                 n += 1
             except OSError:
+                with suppress(OSError):
+                    bak_path.unlink()  # a retry must not reuse a copy that may not be on disk
                 return str(bak_path) + _BACKUP_FAILED

@@ -713,6 +713,38 @@ class TestExternalDriftGuard:
         assert result["success"] is True
         assert Path(result["drift_backup"]).read_text(encoding="utf-8") == drifted
 
+    def test_oversized_delete_needs_an_exact_flushed_copy_of_the_current_file(self, store, monkeypatch):
+        """Removing an oversized entry is refused when the copy cannot be flushed, or when an
+        outside writer (which takes no lock) changed the file after it was read. Otherwise the
+        copy holds the file's exact bytes, and a repeated refusal keeps one copy."""
+        store.add("memory", "User likes brevity.")
+        path = self._plant_drift(store)
+        drifted = b"\xef\xbb\xbf" + path.read_bytes().replace(b"\n", b"\r\n")  # as Notepad saves it
+        path.write_bytes(drifted)
+
+        def disk_full(fd):
+            raise OSError(28, "No space left on device")
+        with monkeypatch.context() as m:
+            m.setattr("tools.memory_tool_store.os.fsync", disk_full)
+            assert store.remove("memory", "User likes")["success"] is False
+        assert path.read_bytes() == drifted and not list(path.parent.glob("MEMORY.md.bak.*"))
+
+        read = store._read_raw_checked
+
+        def read_then_outside_append(p):
+            result = read(p)
+            path.write_bytes(drifted + b" outside")
+            return result
+        with monkeypatch.context() as m:
+            m.setattr(store, "_read_raw_checked", read_then_outside_append)
+            assert store.remove("memory", "User likes")["success"] is False
+        assert path.read_bytes() == drifted + b" outside"
+
+        path.write_bytes(drifted)
+        refused = [store.replace("memory", "User likes", "Short.")["drift_backup"] for _ in range(2)]
+        assert store.remove("memory", "User likes")["drift_backup"] == refused[0] == refused[1]
+        assert Path(refused[0]).read_bytes() == drifted
+
     def test_drift_guard_also_protects_user_target(self, store):
         """USER.md gets the same guarantee as MEMORY.md."""
         store.add("user", "Some preference.")

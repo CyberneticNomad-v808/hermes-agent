@@ -122,6 +122,86 @@ def _session_was_rotated_by_compression(session_db: Any, session_id: str, store:
     return bool(session and session.get("ended_at") is not None and session.get("end_reason") == "compression")
 
 
+def _held_rows(agent: Any, lease: Any, messages: list, durable: Any) -> tuple[Any, int]:
+    """``durable`` (the rows of ``lease.sid``, with ids) as far as this turn's list reaches, and how many of its
+    rows are the input this turn saved early itself (``save_input_before_compaction``).
+
+    After that save the held list ends in an exact row: the input, or the last row of the handoff an earlier
+    pass published. A newer row was appended meanwhile by another writer, such as a mirrored cron delivery.
+    The lease watermark is capped below it, so publication clones it after the handoff instead of leaving it in
+    the closed parent, and no summary or request of this turn reads it.
+
+    The saved input is not growth by another writer: counting it would swap the live list, whose current message
+    still holds its image parts, for the stored text of a history that repair had only made one row shorter. It
+    counts only in the session it was saved in, by its row id: a later pass's child holds it under another id."""
+    saved_sid, saved_row = vars(agent).get("_input_saved_for_compaction") or (None, None)
+    if saved_sid is None or not isinstance(durable, list):
+        return durable, 0
+    if lease.watermark is not None:
+        from agent.conversation_compression import _held_watermark
+        cap = lease.watermark = _held_watermark(agent, lease.watermark, messages, None)
+        durable = [m for m in durable if not isinstance(m.get("_row_id"), int) or m["_row_id"] <= cap]
+    return durable, sum(saved_sid == lease.sid and m.get("_row_id") == saved_row for m in durable)
+
+
+def _cover_unseen_rows(agent: Any, lease: Any, messages: list, in_place: bool) -> tuple[bool, bool]:
+    """``(in_place, safe)`` for this pass: keep rows another writer added between this turn's history load and
+    the early save of its input (a mirrored cron delivery), which the held list does not have.
+
+    Such a row sits below the saved input, so no watermark separates the two: a rotated child gets one id range,
+    and would drop the row or copy the input twice. The in-place commit takes the exact ids it covers and
+    re-appends every other row, so this pass commits in place whatever the configured mode, and the next pass
+    is back to it. Held rows are named by row id or ``message_uid``; rows a repair folded into a held dict
+    follow that dict's own row. A finished exchange is not kept unread: a rotating pass adopts it as before.
+    ``safe`` is False when a row's owner cannot be told: compaction is put off."""
+    saved_sid, saved_row = vars(agent).get("_input_saved_for_compaction") or (None, None)
+    if saved_sid is None or saved_sid != lease.sid or lease.db is None:
+        return in_place, True
+    from agent.conversation_compression_archive import ABSORBED_ROW_IDS
+    from session_rules.turns import MERGED_DURABLE_ROWS, UNNAMED_DURABLE_ROWS
+    try:
+        rows = (_read_conversation(lease.store, lease.sid, include_row_ids=True) if lease.store is not None
+                else lease.db.get_messages_as_conversation(lease.sid, include_row_ids=True))
+    except Exception as exc:  # health: allow BLE001 -- unread rows are never archived; the caller releases the lease
+        logger.warning("compression skipped: rows of session=%s could not be read (%s)", lease.sid, exc)
+        return in_place, False
+    uids: dict[int, Any] = {rid: m.get("message_uid") for m in rows if isinstance(rid := m.get("_row_id"), int)}
+    if saved_row not in uids:
+        return in_place, True  # an earlier in-place pass replaced it, and that commit already kept such rows
+    below = sorted(row_id for row_id in uids if row_id < saved_row)
+    held: set[int] = {saved_row}
+    folded: dict[int, int] = {}
+    by_uid = {uid: row_id for row_id, uid in uids.items() if uid}
+    for m in filter(lambda m: isinstance(m, dict), messages):
+        named = m.get("_row_id")
+        row_id = named if isinstance(named, int) and named in uids else by_uid.get(m.get("message_uid"))
+        if row_id is None:
+            continue
+        absorbed = m.get(ABSORBED_ROW_IDS) or ()
+        held.update((row_id, *absorbed))
+        folded[row_id] = max(0, int(m.get(MERGED_DURABLE_ROWS) or 1) - 1 + int(m.get(UNNAMED_DURABLE_ROWS) or 0)
+                             - len(absorbed))
+    newest = max((row_id for row_id in below if row_id in held), default=None)
+    if newest is None or newest == below[-1]:
+        return in_place, True  # nothing landed before the save, or a client-managed history without row names
+    for row_id, count in sorted(folded.items()):
+        behind = [r for r in below if r > row_id and r not in held][:count]
+        if len(behind) < count and row_id >= newest:
+            logger.info("compression deferred: session=%s has rows this turn may not have read", lease.sid)
+            return in_place, False
+        # Folded rows that are not behind their dict cannot be told from older unread ones: covered, as ever.
+        held.update(behind if len(behind) == count else [r for r in below if r < newest])
+    if below[-1] in held:
+        return in_place, True
+    if not in_place:
+        roles = [m.get("role") for m in rows if m.get("_row_id") in uids and newest < m["_row_id"] < saved_row
+                 and m["_row_id"] not in held]
+        if "user" in roles and "assistant" in roles[roles.index("user"):]:
+            return False, True  # a turn another surface finished: ``_adopt_grown_durable_parent`` reads it in order
+    lease.covered_ids = sorted(row_id for row_id in uids if row_id in held)
+    return True, True
+
+
 def _active_watermark(store: Any, session_db: Any, session_id: str) -> int:
     """MAX(id) of the session's active rows (0 when none), through ``store`` when given, else ``session_db``."""
     if store is not None:

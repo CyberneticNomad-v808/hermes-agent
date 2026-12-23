@@ -109,7 +109,7 @@ def test_earlier_merged_pair_does_not_rewind_unrelated_answer_on_edited_tail():
 
 
 def test_merged_pair_inside_carried_tail_with_edited_row_keeps_prior_answer_in_recall():
-    """Astra R2 P1: a merged user pair inside the carried tail alongside an edited row rewinds only the
+    """A merged user pair inside the carried tail alongside an edited row rewinds only the
     carried rows (U1, U2, A1, A2) and never widens back onto an earlier summarized answer (A0)."""
     with _BACKEND_FACTORIES["sqlite"]() as backend:
         store = backend.open(_SCOPES[0])
@@ -145,7 +145,7 @@ def test_merged_pair_inside_carried_tail_with_edited_row_keeps_prior_answer_in_r
 
 
 def test_edited_tail_sliding_past_merged_pair_does_not_rewind_earlier_prompts():
-    """2c/thermo R2 P1: [U1, U2, alpha, Q(edited)] with tail [alpha, Q] keeps U1 and U2 in recall."""
+    """[U1, U2, alpha, Q(edited)] with tail [alpha, Q] keeps U1 and U2 in recall."""
     with _BACKEND_FACTORIES["sqlite"]() as backend:
         store = backend.open(_SCOPES[0])
         repo = store.messages
@@ -173,7 +173,7 @@ def test_edited_tail_sliding_past_merged_pair_does_not_rewind_earlier_prompts():
 
 @pytest.mark.parametrize("backend_name", sorted(_BACKEND_FACTORIES))
 def test_snapshotless_timestamped_tail_carry_rewinds_original_on_both_backends(backend_name):
-    """P2: a snapshot-less uid prompt with a gateway timestamp carried in the tail rewinds its original
+    """A snapshot-less uid prompt with a gateway timestamp carried in the tail rewinds its original
     on both SQLite and in-memory backends so recall finds it once."""
     with _BACKEND_FACTORIES[backend_name]() as backend:
         store = backend.open(_SCOPES[0])
@@ -194,3 +194,62 @@ def test_snapshotless_timestamped_tail_carry_rewinds_original_on_both_backends(b
         original = next(r for r in rows if r.content == "uniquetskey carried prompt")
         assert original.visibility.value == "rewound"
         assert len(store.search.search_messages("uniquetskey", session_ids=["tst"])) == 1
+
+
+@pytest.mark.parametrize("backend_name", sorted(_BACKEND_FACTORIES))
+def test_snapshotless_timestamped_summary_merged_tail_carry_rewinds_original(backend_name):
+    """A snapshot-less uid prompt with a gateway timestamp AND a merged summary still rewinds its
+    original on both backends via timestamp-stripped _pre_merge_content."""
+    with _BACKEND_FACTORIES[backend_name]() as backend:
+        store = backend.open(_SCOPES[0])
+        repo = store.messages
+        store.sessions.create(NewSession(session_id="tstm", source="cli"))
+        repo.append("tstm", NewMessage(role="user", content="older ask"))
+        repo.append("tstm", NewMessage(role="assistant", content="older reply"))
+        repo.append("tstm", NewMessage(role="user", content="uniquetsmerged carried prompt"))
+        held = [m.as_openai_message() for m in repo.read_conversation("tstm")]
+        held[-1]["content"] = "[Tue 2026-12-22 10:00:00 CET] " + held[-1]["content"]
+        mark = int(repo.active_watermark("tstm").last_active)
+        carry = dict(held[-1])
+        compressor = ContextCompressor("offline", config_context_length=100000, quiet_mode=True)
+        compressor._merge_summary_into_tail_row(carry, "[CONTEXT COMPACTION] old work", "user", True)
+        covered, unresolved = coverage_for_commit(None, "tstm", held, persistence=store)
+        commit_compaction(None, store, "tstm", [carry], watermark=mark, tail_count=1,
+                          covered_ids=covered, unresolved_held=unresolved)
+        rows = list(repo.read_transcript("tstm", TranscriptRead(view=TranscriptView.ALL)))
+        original = next(r for r in rows if r.content == "uniquetsmerged carried prompt")
+        assert original.visibility.value == "rewound"
+        assert len(store.search.search_messages("uniquetsmerged", session_ids=["tstm"])) == 1
+
+
+def test_folded_assistant_in_carried_tail_with_edited_row_keeps_prior_user_in_recall():
+    """A folded assistant (UNNAMED_DURABLE_ROWS + RETIRED_DURABLE_ROWS) carried alongside an edited
+    row rewinds only its own folded rows (A1, A2) and never widens back onto an earlier user row (U0)."""
+    with _BACKEND_FACTORIES["sqlite"]() as backend:
+        store = backend.open(_SCOPES[0])
+        repo = store.messages
+        store.sessions.create(NewSession(session_id="fa", source="cli"))
+        for role, text in (
+            ("user", "uniqueu0prompt initial"),
+            ("assistant", "folded part one"),
+            ("assistant", "folded part two"),
+            ("user", "question Q"),
+        ):
+            repo.append("fa", NewMessage(role=role, content=text))
+        held = [m.as_openai_message() for m in repo.read_conversation("fa", ConversationRequest(repair_alternation=True))]
+        mark = int(repo.active_watermark("fa").last_active)
+        store.holder()._conn.execute(
+            "UPDATE messages SET content = ? WHERE session_id = ? AND content = ?",
+            ("question Q edited", "fa", "question Q"),
+        )
+        covered, unresolved = coverage_for_commit(None, "fa", held, persistence=store)
+        tail = [dict(m) for m in held[-2:]]  # [folded(A1+A2), Q]
+        commit_compaction(None, store, "fa", [{"role": "user", "content": "[CONTEXT COMPACTION] summary"}, *tail],
+                          watermark=mark, tail_count=2, covered_ids=covered, unresolved_held=unresolved)
+        rows = list(repo.read_transcript("fa", TranscriptRead(view=TranscriptView.ALL)))
+        u0 = next(r for r in rows if r.content == "uniqueu0prompt initial")
+        a1 = next(r for r in rows if r.content == "folded part one")
+        a2 = next(r for r in rows if r.content == "folded part two")
+        assert u0.visibility.value == "compaction_archived"
+        assert a1.visibility.value == "rewound" and a2.visibility.value == "rewound"
+        assert len(store.search.search_messages("uniqueu0prompt", session_ids=["fa"])) == 1

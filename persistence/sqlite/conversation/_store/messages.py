@@ -778,7 +778,7 @@ def _clone_message_rows(holder: StoreHolder, conn, tail_ids: list[int], *, sessi
 def _archive_named_rows(
     holder: StoreHolder, conn, session_id: str, compacted_messages: list[dict[str, Any]], covered: list[int], *,
     tail_count: int, carried_messages: Optional[list[dict[str, Any]]], patched_model_config: Any,
-    patch: bool, merged_away: set[int], originals: dict, legacy: tuple, replacements: dict[int, int],
+    patch: bool, merged_away: Any, originals: dict, legacy: tuple, replacements: dict[int, int],
 ) -> int:
     """Archive *covered* as summarized and clone every other active row after the new set.
 

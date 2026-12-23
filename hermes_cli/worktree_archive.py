@@ -396,8 +396,9 @@ def _add_args(repo_root: str, dest: Path, branch: Optional[str], head: str, env)
     return [*base, "--detach", str(dest), head], True
 
 
-def restore_archive(repo_root: str, name: str, target=None) -> dict:
-    """Recreate the archived tree at its original path (or *target*); raises ArchiveError."""
+def restore_archive(repo_root: str, name: str, target=None, *, require_branch: bool = False) -> dict:
+    """Recreate the archived tree at its original path (or *target*); raises ArchiveError and leaves no partial
+    tree behind. *require_branch* refuses instead of detaching when the archived branch moved or is checked out."""
     arc = find_archive(repo_root, name)
     if arc is None:
         raise ArchiveError(f"no archive named {name}")
@@ -409,14 +410,20 @@ def restore_archive(repo_root: str, name: str, target=None) -> dict:
         raise ArchiveError(f"{dest} already exists; pass a different path")
     env = _env(repo_root)
     args, detached = _add_args(repo_root, dest, meta.get("branch"), head, env)
+    if detached and require_branch and meta.get("branch"):
+        raise ArchiveError(f"branch {meta['branch']} moved since the archive or is checked out in another worktree")
     dest.parent.mkdir(parents=True, exist_ok=True)
     _ok(args, repo_root, env)
-    wenv = _env(dest)
-    empty_tree = _ok(["mktree"], dest, wenv, stdin_text="").strip()
-    _ok(["read-tree", f"{arc.sha}^{{tree}}"], dest, wenv)
-    _raw_attrs(["checkout-index", "-a", "-f"], dest, wenv, empty_tree)
-    _write_raw(dest, wenv)  # checkout-index still converted per info/attributes
-    _ok(["read-tree", f"{index_commit}^{{tree}}"], dest, wenv)
+    try:
+        wenv = _env(dest)
+        empty_tree = _ok(["mktree"], dest, wenv, stdin_text="").strip()
+        _ok(["read-tree", f"{arc.sha}^{{tree}}"], dest, wenv)
+        _raw_attrs(["checkout-index", "-a", "-f"], dest, wenv, empty_tree)
+        _write_raw(dest, wenv)  # checkout-index still converted per info/attributes
+        _ok(["read-tree", f"{index_commit}^{{tree}}"], dest, wenv)
+    except BaseException:  # ours since the add above; a half-written tree would pass for the archived work
+        _run(["worktree", "remove", "--force", str(dest)], repo_root, env)
+        raise
     _run(["update-index", "-q", "--refresh"], dest, wenv)
     from hermes_cli.worktree_registry import record_worktree_repo
     record_worktree_repo(repo_root)

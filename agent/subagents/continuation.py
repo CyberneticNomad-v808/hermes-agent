@@ -202,6 +202,8 @@ def _start(
         except Exception:  # health: allow BLE001 -- fail closed before persisting an unverified fence owner
             return None, "Could not verify conversation lineage to reconcile subagent effects. Retry once storage is available."
         message += effect_fence_note(db, sid, owner, session_id, home=profile_home(parent_agent, store=db))
+        from agent.subagents.resumable import hold_claim, last_workspace
+        workspace = last_workspace(parent_agent, sid)  # raises (the continue is refused) when its worktree is lost
         task_list = [{"goal": message}]  # the run's user turn; the system prompt is rebuilt from the original goal
         live_home = _parent_live_home(parent_agent)
         live_id, writers, paths = create_live_transcripts(
@@ -225,8 +227,7 @@ def _start(
             children[0][2]._session_init_model_config["_delegate_from"] = delegated_from
         children[0][2]._delegate_continue_history = history
         children[0][2]._delegate_run_origin = run_origin  # a parent's own continue ends automatic resumes of it
-        from agent.subagents.resumable import hold_claim, last_workspace
-        children[0][2]._delegate_continue_workspace = last_workspace(parent_agent, sid)
+        children[0][2]._delegate_continue_workspace = workspace
         if record is not None:  # a run that fails before it records itself hands the claim back
             hold_claim(children[0][2], parent_agent, sid, record)
         if run_origin == "auto":  # the last word is the parent's: a stop, /stop, /new or replacement since the claim

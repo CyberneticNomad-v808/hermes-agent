@@ -32,6 +32,7 @@ from agent.skill_utils import (
     is_excluded_skill_path,
     is_skill_description_truncated_for_prompt,
     iter_skill_index_files,
+    may_declare_name,
     parse_frontmatter as _parse_frontmatter,
     SKILL_PROMPT_DESC_LIMIT)
 from tools.skill_manager_guards import (
@@ -261,12 +262,10 @@ def _read_frontmatter_name(skill_md: Path, wanted: Optional[str] = None) -> Opti
     With ``wanted``, a header that cannot declare that name is None without a YAML parse.
     """
     try:
-        from agent.skill_utils import may_declare_name, parse_frontmatter
-
         content = skill_md.read_text(encoding="utf-8-sig", errors="replace")[:4000]
         if wanted is not None and not may_declare_name(content, wanted):
             return None
-        frontmatter, _ = parse_frontmatter(content)
+        frontmatter, _ = _parse_frontmatter(content)
     except OSError:
         logger.debug("frontmatter read failed for %s", skill_md, exc_info=True)
         return None

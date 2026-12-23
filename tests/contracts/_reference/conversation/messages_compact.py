@@ -86,8 +86,8 @@ def _held_row_matches(rows: Sequence[_StoredRow], held: HeldMessage, claimed: se
             if held.db_row_snapshot is not None:
                 return [live[0].id] if held.db_row_snapshot == _row_snapshot(live[0].message) else []
             if isinstance(held.content, str):
-                stripped, changed = strip_leading_message_timestamps(held.content)
-                if changed and _stored_identity(live[0]) == row_identity(held.role, stripped, held.tool_call_id, held.tool_calls):
+                stripped, _ = strip_leading_message_timestamps(held.content)
+                if stripped != held.content and _stored_identity(live[0]) == row_identity(held.role, stripped, held.tool_call_id, held.tool_calls):
                     return [live[0].id]
             return []
         if not live and any(row.visibility is not RowVisibility.ACTIVE for row in named):
@@ -195,22 +195,51 @@ def _proved_ids(rows: Sequence[_StoredRow], coverage: Optional[HeldCoverage], fl
     return list(dict.fromkeys(proved)), merged_away
 
 
+def _covered_merged_run(ordered_rows: Sequence[_StoredRow], merged_away: set[int], taken: list[int], m: NewMessage) -> list[int]:
+    """Match an id-less ``merged_durable_rows`` tail message to its unique adjacent user run in *ordered_rows*."""
+    raw = m.pre_merge_content if m.pre_merge_content is not None else m.content
+    if m.role != "user" or not isinstance(raw, str) or m.merged_durable_rows < 2:
+        return []
+    content, _ = strip_leading_message_timestamps(raw)
+    taken_set = set(taken)
+    seq = [(row.id, row.message.role, policy.loaded_view(row.message.role, row.message.content))
+           for row in ordered_rows
+           if row.id not in taken_set and not (row.id in merged_away and row.message.role != "user")]
+    runs: list[list[int]] = []
+    for start in range(len(seq)):
+        merged = ""
+        for end in range(start, len(seq)):
+            _rid, role, part = seq[end]
+            if role != "user" or not isinstance(part, str):
+                break
+            merged = f"{merged}\n\n{part}" if merged and part else (merged or part)
+            if not content.startswith(merged):
+                break
+            if end - start + 1 == m.merged_durable_rows:
+                if merged == content:
+                    runs.append([seq[i][0] for i in range(start, end + 1)])
+                break
+    return runs[0] if len(runs) == 1 else []
+
+
 def _tail_originals(rows: Sequence[_StoredRow], covered_active: list[int], tail: Sequence[NewMessage], merged_away: set[int]) -> list[int]:
-    """The covered rows the carried ``tail`` messages are copies of, by each one's own identity (``_tail_originals``): a ``repair_target`` whose row still holds its identity (or the version its ``db_row_snapshot`` names: a re-render) and the ids it lists in ``absorbed_row_ids``, else its uid (same rule), else (a pre-uid message) the one row its ``db_row_snapshot`` names or the row holding its identity at its clock tick, else (naming nothing: a bare engine copy) the newest covered row holding its identity that no named message took. A message naming no covered row rewinds nothing; only a repaired transcript (rows merged or folded into another held message, or an id-less tail message standing for unnamed rows) keeps the newest-rows count, widened by each merged row."""
+    """The covered rows the carried ``tail`` messages are copies of, by each one's own identity (``_tail_originals``): a ``repair_target`` whose row still holds its identity (or the version its ``db_row_snapshot`` names, a snapshot-less gateway-timestamp re-render, or its ``pre_merge_content``) and the ids it lists in ``absorbed_row_ids``, else its uid (same rule), else (a pre-uid message) the one row its ``db_row_snapshot`` names or the row holding its identity at its clock tick, else (an id-less ``merged_durable_rows`` message) its unique adjacent user run in ``covered_active``, else (naming nothing: a bare engine copy) the newest covered row holding its identity that no named message took. A message naming no covered row rewinds nothing; only an id-less tail message carrying ``unnamed_durable_rows`` keeps the newest-rows count, widened by ``merged_away``."""
     def ids(m: NewMessage) -> list[int]:
         return [int(i) for i in (m.repair_target, *m.absorbed_row_ids) if i is not None and int(i) > 0]
 
     def holds(row: _StoredRow, m: NewMessage, identity) -> bool:
-        # Its stored identity, a re-render whose load-time snapshot still equals the row's version, or a summary
-        # merge whose pre-merge content is the row's identity (``_holds_version``).
-        return (_stored_identity(row) == identity or (m.db_row_snapshot is not None and m.db_row_snapshot == _row_snapshot(row.message))
-                or (m.pre_merge_content is not None
-                    and _stored_identity(row) == row_identity(m.role, m.pre_merge_content, m.tool_call_id, m.tool_calls)))
+        # Its stored identity, a snapshot-proved re-render, a snapshot-less gateway-timestamp re-render,
+        # or a summary merge whose pre-merge content matches (``_holds_version``).
+        if _stored_identity(row) == identity or (m.db_row_snapshot is not None and m.db_row_snapshot == _row_snapshot(row.message)):
+            return True
+        if isinstance(m.content, str):
+            stripped, _ = strip_leading_message_timestamps(m.content)
+            if stripped != m.content and _stored_identity(row) == row_identity(m.role, stripped, m.tool_call_id, m.tool_calls):
+                return True
+        return (m.pre_merge_content is not None
+                and _stored_identity(row) == row_identity(m.role, m.pre_merge_content, m.tool_call_id, m.tool_calls))
 
-    tail_window = covered_active[-len(tail):] if tail else []
-    if any(row_id in merged_away for row_id in tail_window) or any(
-        not ids(m) and (m.merged_durable_rows or m.unnamed_durable_rows) for m in tail
-    ):
+    if any(not ids(m) and m.unnamed_durable_rows for m in tail):
         width = len(tail)
         while True:
             window = covered_active[-width:]
@@ -220,15 +249,19 @@ def _tail_originals(rows: Sequence[_StoredRow], covered_active: list[int], tail:
             width = need
     covered = set(covered_active)
     by_id = {row.id: row for row in rows if row.id in covered}
+    ordered_rows = [by_id[rid] for rid in covered_active if rid in by_id]
     taken: list[int] = []
-    # Named messages (ids, uid or load snapshot) take theirs first; a bare one then takes the newest covered row holding it.
+    # Named messages (ids, uid, load snapshot, clock tick, or merged user run) take theirs first; a bare one then takes the newest covered row holding it.
     newest_first = list(tail)[::-1]
-    for m in sorted(newest_first, key=lambda m: not (ids(m) or m.message_uid or m.db_row_snapshot or m.timestamp is not None)):
+    for m in sorted(newest_first, key=lambda m: not (ids(m) or m.message_uid or m.db_row_snapshot or m.timestamp is not None or m.merged_durable_rows >= 2)):
         identity = row_identity(m.role, m.content, m.tool_call_id, m.tool_calls)
         if named_ids := ids(m):
             target = None if m.repair_target is None else int(m.repair_target)
             taken += [i for i in named_ids if i in by_id and i not in taken
                       and (i != target or holds(by_id[i], m, identity))]
+            continue
+        if m.merged_durable_rows >= 2:
+            taken.extend(_covered_merged_run(ordered_rows, merged_away, taken, m))
             continue
         uid = m.message_uid or None
         if uid is None and m.db_row_snapshot is not None:

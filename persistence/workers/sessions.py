@@ -34,7 +34,7 @@ __all__ = [
 #: A ``tools[]`` freeze pin: ``{"version", "tools"[, "delegation_backend"]}`` or a legacy list of tool names.
 ToolPin = Mapping[str, JsonValue] | list[str]
 
-#: One transcript row on the worker wire: a message dict whose keys lie in :data:`persistence.workers.vocabulary.HANDOFF_MESSAGE_FIELDS` (``_compressed_summary_has_user_turn`` only on compaction handoffs).
+#: One transcript row on the worker wire: a message dict whose keys lie in :data:`persistence.workers.vocabulary.HANDOFF_MESSAGE_FIELDS` (``_compressed_summary_has_user_turn`` and ``_pre_merge_content`` only on compaction handoffs).
 WorkerMessage = TypedDict("WorkerMessage", {
     "role": Required[str], "content": JsonValue, "tool_name": str | None, "tool_calls": list[JsonValue] | None,
     "tool_call_id": str | None, "token_count": int | None, "finish_reason": str | None, "reasoning": str | None,
@@ -46,7 +46,7 @@ WorkerMessage = TypedDict("WorkerMessage", {
     "data_use": list[str], "_submit_row_session_id": str, "_merged_turn_prefix": str, "message_uid": str,
     "_absorbed_message_uids": list[str], "_tool_call_uids": ToolCallUids, "_tool_call_uid": str,
     "_merged_durable_rows": int, "_unnamed_durable_rows": int, "_retired_durable_rows": JsonValue,
-    "_absorbed_row_ids": list[int], "_compressed_summary_has_user_turn": bool,
+    "_absorbed_row_ids": list[int], "_compressed_summary_has_user_turn": bool, "_pre_merge_content": JsonValue,
 }, total=False)
 
 

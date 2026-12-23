@@ -106,3 +106,91 @@ def test_earlier_merged_pair_does_not_rewind_unrelated_answer_on_edited_tail():
         alpha = next(r for r in rows if r.content == "uniquemergeanswer alpha")
         assert alpha.visibility.value == "compaction_archived"
         assert len(store.search.search_messages("uniquemergeanswer", session_ids=["m"])) == 1
+
+
+def test_merged_pair_inside_carried_tail_with_edited_row_keeps_prior_answer_in_recall():
+    """Astra R2 P1: a merged user pair inside the carried tail alongside an edited row rewinds only the
+    carried rows (U1, U2, A1, A2) and never widens back onto an earlier summarized answer (A0)."""
+    with _BACKEND_FACTORIES["sqlite"]() as backend:
+        store = backend.open(_SCOPES[0])
+        repo = store.messages
+        store.sessions.create(NewSession(session_id="m2", source="cli"))
+        for role, text in (
+            ("user", "question Q0"),
+            ("assistant", "uniquea0answer zero"),
+            ("user", "first merged U1"),
+            ("user", "second merged U2"),
+            ("assistant", "answer A1"),
+            ("user", "question Q2"),
+            ("assistant", "answer A2"),
+        ):
+            repo.append("m2", NewMessage(role=role, content=text))
+        held = [m.as_openai_message() for m in repo.read_conversation("m2", ConversationRequest(repair_alternation=True))]
+        mark = int(repo.active_watermark("m2").last_active)
+        store.holder()._conn.execute(
+            "UPDATE messages SET content = ? WHERE session_id = ? AND content = ?",
+            ("question Q2 edited", "m2", "question Q2"),
+        )
+        covered, unresolved = coverage_for_commit(None, "m2", held, persistence=store)
+        tail = [dict(m) for m in held[-4:]]  # [merged(U1+U2), A1, Q2, A2]
+        commit_compaction(None, store, "m2", [{"role": "user", "content": "[CONTEXT COMPACTION] summary"}, *tail],
+                          watermark=mark, tail_count=4, covered_ids=covered, unresolved_held=unresolved)
+        rows = list(repo.read_transcript("m2", TranscriptRead(view=TranscriptView.ALL)))
+        a0 = next(r for r in rows if r.content == "uniquea0answer zero")
+        u1 = next(r for r in rows if r.content == "first merged U1")
+        u2 = next(r for r in rows if r.content == "second merged U2")
+        assert a0.visibility.value == "compaction_archived"
+        assert u1.visibility.value == "rewound" and u2.visibility.value == "rewound"
+        assert len(store.search.search_messages("uniquea0answer", session_ids=["m2"])) == 1
+
+
+def test_edited_tail_sliding_past_merged_pair_does_not_rewind_earlier_prompts():
+    """2c/thermo R2 P1: [U1, U2, alpha, Q(edited)] with tail [alpha, Q] keeps U1 and U2 in recall."""
+    with _BACKEND_FACTORIES["sqlite"]() as backend:
+        store = backend.open(_SCOPES[0])
+        repo = store.messages
+        store.sessions.create(NewSession(session_id="m3", source="cli"))
+        for role, text in (
+            ("user", "uniquefirstprompt u1"),
+            ("user", "uniquesecondprompt u2"),
+            ("assistant", "alpha answer"),
+            ("user", "question Q"),
+        ):
+            repo.append("m3", NewMessage(role=role, content=text))
+        held = [m.as_openai_message() for m in repo.read_conversation("m3", ConversationRequest(repair_alternation=True))]
+        mark = int(repo.active_watermark("m3").last_active)
+        store.holder()._conn.execute(
+            "UPDATE messages SET content = ? WHERE session_id = ? AND content = ?",
+            ("question Q edited", "m3", "question Q"),
+        )
+        covered, unresolved = coverage_for_commit(None, "m3", held, persistence=store)
+        tail = [dict(m) for m in held[-2:]]  # [alpha, Q]
+        commit_compaction(None, store, "m3", [{"role": "user", "content": "[CONTEXT COMPACTION] summary"}, *tail],
+                          watermark=mark, tail_count=2, covered_ids=covered, unresolved_held=unresolved)
+        assert len(store.search.search_messages("uniquefirstprompt", session_ids=["m3"])) == 1
+        assert len(store.search.search_messages("uniquesecondprompt", session_ids=["m3"])) == 1
+
+
+@pytest.mark.parametrize("backend_name", sorted(_BACKEND_FACTORIES))
+def test_snapshotless_timestamped_tail_carry_rewinds_original_on_both_backends(backend_name):
+    """P2: a snapshot-less uid prompt with a gateway timestamp carried in the tail rewinds its original
+    on both SQLite and in-memory backends so recall finds it once."""
+    with _BACKEND_FACTORIES[backend_name]() as backend:
+        store = backend.open(_SCOPES[0])
+        repo = store.messages
+        store.sessions.create(NewSession(session_id="tst", source="cli"))
+        repo.append("tst", NewMessage(role="user", content="older ask"))
+        repo.append("tst", NewMessage(role="assistant", content="older reply"))
+        repo.append("tst", NewMessage(role="user", content="uniquetskey carried prompt"))
+        held = [m.as_openai_message() for m in repo.read_conversation("tst")]
+        assert "_db_row_snapshot" not in held[-1] and "message_uid" in held[-1]
+        held[-1]["content"] = "[Tue 2026-12-22 10:00:00 CET] " + held[-1]["content"]
+        mark = int(repo.active_watermark("tst").last_active)
+        covered, unresolved = coverage_for_commit(None, "tst", held, persistence=store)
+        carry = dict(held[-1])
+        commit_compaction(None, store, "tst", [{"role": "user", "content": "[CONTEXT COMPACTION] summary"}, carry],
+                          watermark=mark, tail_count=1, covered_ids=covered, unresolved_held=unresolved)
+        rows = list(repo.read_transcript("tst", TranscriptRead(view=TranscriptView.ALL)))
+        original = next(r for r in rows if r.content == "uniquetskey carried prompt")
+        assert original.visibility.value == "rewound"
+        assert len(store.search.search_messages("uniquetskey", session_ids=["tst"])) == 1

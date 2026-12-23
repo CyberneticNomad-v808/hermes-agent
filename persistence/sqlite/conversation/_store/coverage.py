@@ -12,7 +12,7 @@ from persistence.sqlite.conversation._store.messages import (
     _decode_content, _decode_display_metadata, _encode_content, _loaded_view_content, _row_identity, _serialized_message_row,
 )
 from persistence.sqlite.conversation._store.messages_sql import _parse_tool_calls
-from persistence.sqlite.conversation._store.rules import DB_ROW_SNAPSHOT, PRE_MERGE_CONTENT
+from persistence.sqlite.conversation._store.rules import DB_ROW_SNAPSHOT, PRE_MERGE_CONTENT, strip_leading_message_timestamps
 
 
 def _text_of(content: Any) -> str:
@@ -367,9 +367,8 @@ def _same_timestamp_stripped_payload(row, message):
     content = message.get("content")
     if not isinstance(content, str):
         return False
-    from persistence.sqlite.conversation._store.rules import strip_leading_message_timestamps
-    stripped, changed = strip_leading_message_timestamps(content)
-    return changed and _same_payload(row, {**message, "content": stripped})
+    stripped, _ = strip_leading_message_timestamps(content)
+    return stripped != content and _same_payload(row, {**message, "content": stripped})
 
 
 def _matching_active_ids(
@@ -515,8 +514,6 @@ def _merged_user_run(
     content, width = message.get("content"), message.get(MERGED_DURABLE_ROWS)
     if message.get("role") != "user" or not isinstance(content, str) or type(width) is not int or width < 2:
         return []
-    from persistence.sqlite.conversation._store.rules import strip_leading_message_timestamps
-
     content, _ = strip_leading_message_timestamps(content)
     bound = watermark is not None
     rows = [
@@ -720,10 +717,42 @@ def _carried_tail_window(conn, session_id: str, compacted_messages: list[dict[st
 
 def _holds_version(row, message: dict[str, Any]) -> bool:
     """Whether *message* is a copy of *row* as stored now: an equal payload, a re-render (gateway timestamps,
-    a summary merged in) whose load-time snapshot still equals the row's version, or a summary merge whose
-    pre-merge content is the row's payload (a load without snapshots)."""
+    a summary merged in) whose load-time snapshot still equals the row's version, a snapshot-less gateway
+    timestamp re-render whose stripped content matches, or a summary merge whose pre-merge content matches."""
     return (_same_payload(row, message) or _copy_of_current_row(row, message)
-            or (PRE_MERGE_CONTENT in message and _same_payload(row, {**message, "content": message[PRE_MERGE_CONTENT]})))
+            or _same_timestamp_stripped_payload(row, message)
+            or (message.get(PRE_MERGE_CONTENT) is not None
+                and _same_payload(row, {**message, "content": message[PRE_MERGE_CONTENT]})))
+
+
+def _covered_merged_run(ordered_rows, merged_away: set[int], taken: list[int], message: dict[str, Any]) -> list[int]:
+    """Match an id-less ``MERGED_DURABLE_ROWS`` tail dict to its unique adjacent user run in *ordered_rows*."""
+    from session_rules.turns import MERGED_DURABLE_ROWS
+
+    width = message.get(MERGED_DURABLE_ROWS)
+    raw = message.get(PRE_MERGE_CONTENT) if message.get(PRE_MERGE_CONTENT) is not None else message.get("content")
+    if message.get("role") != "user" or not isinstance(raw, str) or type(width) is not int or width < 2:
+        return []
+    content, _ = strip_leading_message_timestamps(raw)
+    taken_set = set(taken)
+    seq = [(rid, row["role"], _loaded_view_content(row["role"], _decode_content(row["content"])))
+           for rid, row in ordered_rows
+           if rid not in taken_set and not (rid in merged_away and row["role"] != "user")]
+    runs: list[list[int]] = []
+    for start in range(len(seq)):
+        merged = ""
+        for end in range(start, len(seq)):
+            _rid, role, part = seq[end]
+            if role != "user" or not isinstance(part, str):
+                break
+            merged = f"{merged}\n\n{part}" if merged and part else (merged or part)
+            if not content.startswith(merged):
+                break
+            if end - start + 1 == width:
+                if merged == content:
+                    runs.append([seq[i][0] for i in range(start, end + 1)])
+                break
+    return runs[0] if len(runs) == 1 else []
 
 
 def _tail_originals(conn, covered_active: list[int], tail: list[dict[str, Any]], merged_away: set[int]) -> list[int]:
@@ -732,13 +761,13 @@ def _tail_originals(conn, covered_active: list[int], tail: list[dict[str, Any]],
     A dict names its row by ``_row_id`` (when that row still holds its payload, or the version its load-time
     snapshot names: a re-render such as gateway timestamps or a merged summary) and the rows it lists in
     ``_absorbed_row_ids``, else by its uid (same rule), else (a pre-uid dict) by the one row its snapshot names, or the row
-    holding its payload at its stored clock tick. A dict naming no row at all (a plugin engine's bare copy) then takes the newest covered row still holding its payload that no named dict took: covered
+    holding its payload at its stored clock tick, or (an id-less ``MERGED_DURABLE_ROWS`` dict) its unique adjacent
+    user run in *covered_active*. A dict naming no row at all (a plugin engine's bare copy) then takes the newest covered row still holding its payload that no named dict took: covered
     rows are only what the compressor saw, so equal text there is this copy, never another surface's append.
     A dict that names no covered row (unpersisted, or its row changed after the load
     and stays live) rewinds nothing: counting the newest covered rows instead would take an unrelated
-    summarized message out of recall. Only a repaired transcript keeps the count (rows merged or folded
-    into another held dict, or a tail dict standing for unnamed rows), widened by the merged rows, because
-    those rows carry no identity of their own.
+    summarized message out of recall. Only an id-less tail dict carrying ``UNNAMED_DURABLE_ROWS`` keeps
+    the positional count, widened by ``merged_away``, because those rows carry no identity of their own.
     """
     from persistence.sqlite.conversation._store.rules import ABSORBED_ROW_IDS
     from session_rules.turns import MERGED_DURABLE_ROWS, UNNAMED_DURABLE_ROWS
@@ -747,11 +776,7 @@ def _tail_originals(conn, covered_active: list[int], tail: list[dict[str, Any]],
         return [i for i in (message.get("_row_id"), *(message.get(ABSORBED_ROW_IDS) or ()))
                 if isinstance(i, int) and not isinstance(i, bool) and i > 0]
 
-    tail_window = covered_active[-len(tail):] if tail else []
-    if any(row_id in merged_away for row_id in tail_window) or any(
-        isinstance(m, dict) and not _ids(m) and (m.get(MERGED_DURABLE_ROWS) or m.get(UNNAMED_DURABLE_ROWS))
-        for m in tail
-    ):
+    if any(isinstance(m, dict) and not _ids(m) and m.get(UNNAMED_DURABLE_ROWS) for m in tail):
         width = len(tail)
         while True:
             window = covered_active[-width:]
@@ -761,19 +786,23 @@ def _tail_originals(conn, covered_active: list[int], tail: list[dict[str, Any]],
             width = need
     rows = {int(row["id"]): row for row in conn.execute(
         f"SELECT * FROM messages WHERE id IN ({_placeholders(covered_active)})", covered_active)} if covered_active else {}
+    ordered_rows = [(rid, rows[rid]) for rid in covered_active if rid in rows]
     taken: list[int] = []
     def _names_a_row(m: dict[str, Any]) -> bool:
-        return bool(_ids(m) or message_uid_or_none(m) or m.get(DB_ROW_SNAPSHOT) or m.get("timestamp") is not None)
+        return bool(_ids(m) or message_uid_or_none(m) or m.get(DB_ROW_SNAPSHOT) or m.get("timestamp") is not None
+                    or m.get(MERGED_DURABLE_ROWS))
 
-    # Dicts that name a row (id, uid, load snapshot or stored clock tick) take theirs first; a dict naming nothing
-    # (a plugin engine's bare copy) then takes the newest covered row still holding its payload, never one a named
-    # dict is the copy of.
+    # Dicts that name a row (id, uid, load snapshot, clock tick, or merged user run) take theirs first; a dict naming
+    # nothing (a plugin engine's bare copy) then takes the newest covered row still holding its payload.
     held = [m for m in reversed(tail) if isinstance(m, dict)]
     for message in sorted(held, key=lambda m: not _names_a_row(m)):
         if ids := _ids(message):
             row_id = message.get("_row_id")
             taken += [i for i in ids if i in rows and i not in taken
                       and (i != row_id or _holds_version(rows[i], message))]
+            continue
+        if message.get(MERGED_DURABLE_ROWS):
+            taken.extend(_covered_merged_run(ordered_rows, merged_away, taken, message))
             continue
         uid = message_uid_or_none(message)
         if uid is None and isinstance(message.get(DB_ROW_SNAPSHOT), str):

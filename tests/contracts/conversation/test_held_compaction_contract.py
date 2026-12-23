@@ -9,7 +9,7 @@ from datetime import UTC, datetime
 
 import pytest
 
-from persistence import CompressionInProgress, HeldRowRewritten, RowVisibility
+from persistence import CompressionInProgress, RowVisibility
 from persistence.core.identity import MessageId, SessionId
 from persistence.conversation.messages import DB_PERSISTED_MARKER_KEY, HeldCoverage, HeldMessage, NewMessage, TranscriptRead, TranscriptView
 from persistence.conversation.sessions import NewSession

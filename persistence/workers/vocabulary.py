@@ -48,7 +48,7 @@ WORKER_MESSAGE_FIELDS = frozenset({
     "display_kind", "display_metadata", "_row_id", "_canonical_content", "_db_row_snapshot", "_canonical_row", "data_use",
 }) | _PERSISTENCE_ONLY_FIELDS | {"_absorbed_row_ids"}
 
-#: Compaction and publication handoff rows also carry the summary's user-turn flag.
+#: Compaction and publication handoff rows also carry the summary's user-turn flag and pre-merge content.
 HANDOFF_MESSAGE_FIELDS = WORKER_MESSAGE_FIELDS | {"_compressed_summary_has_user_turn", "_pre_merge_content"}
 
 #: The row state the owner stamps on each written message and returns to the worker, ``None`` meaning absent.

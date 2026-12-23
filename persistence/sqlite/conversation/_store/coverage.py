@@ -363,6 +363,15 @@ def _same_payload(row, message):
                              _parse_tool_calls(message.get("tool_calls"))))
 
 
+def _same_timestamp_stripped_payload(row, message):
+    content = message.get("content")
+    if not isinstance(content, str):
+        return False
+    from persistence.sqlite.conversation._store.rules import strip_leading_message_timestamps
+    stripped, changed = strip_leading_message_timestamps(content)
+    return changed and _same_payload(row, {**message, "content": stripped})
+
+
 def _matching_active_ids(
     holder: StoreHolder, conn, session_id: str, message: dict[str, Any], watermark: Optional[int] = None,
 ) -> list[int]:
@@ -393,8 +402,9 @@ def _held_row_matches(
     is the dict's when it still holds the dict's payload or another dict already claimed it. When the
     payloads differ, the row snapshot the load stamped decides: an unchanged row was only re-rendered
     in memory (gateway timestamps, a pruned tool result), so it is the dict's; a changed row was edited
-    after the load and names nothing (it stays live, with the edit), as does a dict without a snapshot,
-    which cannot tell the two apart. A uid that only names rows that left active history names
+    after the load and names nothing (it stays live, with the edit). A dict without a snapshot still
+    matches its uid row when stripping a leading gateway timestamp restores the stored payload, and
+    otherwise names nothing. A uid that only names rows that left active history names
     nothing, unless another compaction summarized them after the load: then this held history is stale
     and the commit declines (:class:`HeldRowRewrittenError`) instead of publishing a second summary.
     Otherwise equal text decides, and only for a dict that came from storage (persist marker or snapshot,
@@ -419,9 +429,7 @@ def _held_row_matches(
                 return [row_id]
             if snapshot is not None:
                 return [row_id] if snapshot == transcript_row_snapshot(live[0]) else []
-            if row_id in _matching_active_ids(holder, conn, session_id, message, watermark):
-                return [row_id]
-            return []
+            return [row_id] if _same_timestamp_stripped_payload(live[0], message) else []
         if not live and any(not row["active"] for row in named):
             if (persisted or snapshot is not None) and any(not row["active"] and row["compacted"] for row in named):
                 from persistence.sqlite._state.errors import HeldRowRewrittenError
@@ -739,8 +747,11 @@ def _tail_originals(conn, covered_active: list[int], tail: list[dict[str, Any]],
         return [i for i in (message.get("_row_id"), *(message.get(ABSORBED_ROW_IDS) or ()))
                 if isinstance(i, int) and not isinstance(i, bool) and i > 0]
 
-    if merged_away or any(isinstance(m, dict) and not _ids(m) and (m.get(MERGED_DURABLE_ROWS) or m.get(UNNAMED_DURABLE_ROWS))
-                          for m in tail):
+    tail_window = covered_active[-len(tail):] if tail else []
+    if any(row_id in merged_away for row_id in tail_window) or any(
+        isinstance(m, dict) and not _ids(m) and (m.get(MERGED_DURABLE_ROWS) or m.get(UNNAMED_DURABLE_ROWS))
+        for m in tail
+    ):
         width = len(tail)
         while True:
             window = covered_active[-width:]

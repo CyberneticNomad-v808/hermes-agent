@@ -9,7 +9,7 @@ import pytest
 
 from agent.context_compressor import ContextCompressor
 from agent.conversation_compression_archive import commit_compaction, coverage_for_commit
-from persistence.conversation.messages import NewMessage, TranscriptRead, TranscriptView
+from persistence.conversation.messages import ConversationRequest, NewMessage, TranscriptRead, TranscriptView
 from persistence.conversation.sessions import NewSession
 from tests.contracts.conftest import _BACKEND_FACTORIES, _SCOPES
 
@@ -57,19 +57,52 @@ def test_worker_handoff_preserves_pre_merge_content():
 
 @pytest.mark.parametrize("backend_name", sorted(_BACKEND_FACTORIES))
 def test_snapshotless_timestamped_prompt_archived_on_compaction(backend_name):
-    """A snapshot-less load (include_row_ids=False, repair_alternation=False) of a timestamped user prompt
-    still resolves its uid-named row during in-place compaction instead of leaving it active."""
+    """A snapshot-less load (include_row_ids=False, repair_alternation=False) with a gateway timestamp
+    prepended in memory still resolves its uid-named row during in-place compaction."""
     with _BACKEND_FACTORIES[backend_name]() as backend:
         store = backend.open(_SCOPES[0])
         repo = store.messages
         store.sessions.create(NewSession(session_id="ts", source="cli"))
-        repo.append("ts", NewMessage(role="user", content="[2026-12-22 10:00] summarize this prompt"))
+        repo.append("ts", NewMessage(role="user", content="summarize this prompt"))
         repo.append("ts", NewMessage(role="assistant", content="done"))
         held = [m.as_openai_message() for m in repo.read_conversation("ts")]
         assert "_db_row_snapshot" not in held[0] and "message_uid" in held[0]
+        held[0]["content"] = "[Tue 2026-12-22 10:00:00 CET] " + held[0]["content"]
         mark = int(repo.active_watermark("ts").last_active)
         covered, unresolved = coverage_for_commit(None, "ts", held, persistence=store)
         commit_compaction(None, store, "ts", [{"role": "user", "content": "[CONTEXT COMPACTION] summary"}],
                           watermark=mark, tail_count=0, covered_ids=covered, unresolved_held=unresolved)
         active = [r.content for r in repo.read_transcript("ts")]
         assert active == ["[CONTEXT COMPACTION] summary"]
+
+
+def test_earlier_merged_pair_does_not_rewind_unrelated_answer_on_edited_tail():
+    """An earlier alternation-merged user pair must not force positional tail rewind that hides an
+    unrelated summarized answer when a carried tail row was edited after the load."""
+    with _BACKEND_FACTORIES["sqlite"]() as backend:
+        store = backend.open(_SCOPES[0])
+        repo = store.messages
+        store.sessions.create(NewSession(session_id="m", source="cli"))
+        for role, text in (
+            ("user", "first prompt"),
+            ("user", "second prompt"),
+            ("assistant", "uniquemergeanswer alpha"),
+            ("user", "question Q"),
+            ("assistant", "answer B"),
+        ):
+            repo.append("m", NewMessage(role=role, content=text))
+        held = [m.as_openai_message() for m in repo.read_conversation("m", ConversationRequest(repair_alternation=True))]
+        mark = int(repo.active_watermark("m").last_active)
+        # Another surface edits Q in place after the load.
+        store.holder()._conn.execute(
+            "UPDATE messages SET content = ? WHERE session_id = ? AND content = ?",
+            ("question Q edited", "m", "question Q"),
+        )
+        covered, unresolved = coverage_for_commit(None, "m", held, persistence=store)
+        replacement = [{"role": "user", "content": "[CONTEXT COMPACTION] summary"}, dict(held[-2]), dict(held[-1])]
+        commit_compaction(None, store, "m", replacement, watermark=mark, tail_count=2,
+                          covered_ids=covered, unresolved_held=unresolved)
+        rows = list(repo.read_transcript("m", TranscriptRead(view=TranscriptView.ALL)))
+        alpha = next(r for r in rows if r.content == "uniquemergeanswer alpha")
+        assert alpha.visibility.value == "compaction_archived"
+        assert len(store.search.search_messages("uniquemergeanswer", session_ids=["m"])) == 1

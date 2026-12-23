@@ -74,7 +74,7 @@ def _matching_active_ids(active: Sequence[_StoredRow], held: HeldMessage, floor:
 
 def _held_row_matches(rows: Sequence[_StoredRow], held: HeldMessage, claimed: set[int], floor: Optional[int],
                       session_id: SessionId) -> Optional[list[int]]:
-    """The one row a held message can be (``coverage._held_row_matches``): ``[]`` when it names none safely, None when ambiguous. Candidates are active at or below ``floor`` with no contradicting uid; a uid-named live row is the message's when its identity still equals it or it is already claimed, else when the load's ``db_row_snapshot`` still equals the row's version (a re-render in memory; a changed version or no snapshot names nothing). A uid naming only rows that left active history names nothing, unless a compaction archived one and the message came from storage (persisted or a snapshot): that history is stale and the commit raises ``HeldRowRewritten``. Otherwise equal text decides, and only for a message from storage (its snapshot, when given, must equal the row's), though repeated open text still abandons the proof; claimed rows only break a tie."""
+    """The one row a held message can be (``coverage._held_row_matches``): ``[]`` when it names none safely, None when ambiguous. Candidates are active at or below ``floor`` with no contradicting uid; a uid-named live row is the message's when its identity still equals it or it is already claimed, else when the load's ``db_row_snapshot`` still equals the row's version (a re-render in memory; a changed version names nothing), or when a snapshot-less message matches after stripping a leading gateway timestamp (otherwise it names nothing). A uid naming only rows that left active history names nothing, unless a compaction archived one and the message came from storage (persisted or a snapshot): that history is stale and the commit raises ``HeldRowRewritten``. Otherwise equal text decides, and only for a message from storage (its snapshot, when given, must equal the row's), though repeated open text still abandons the proof; claimed rows only break a tie."""
     active = [row for row in rows if row.visibility is RowVisibility.ACTIVE]
     from_storage = held.persisted or held.db_row_snapshot is not None
     if held.message_uid:
@@ -85,7 +85,11 @@ def _held_row_matches(rows: Sequence[_StoredRow], held: HeldMessage, claimed: se
                 return [live[0].id]
             if held.db_row_snapshot is not None:
                 return [live[0].id] if held.db_row_snapshot == _row_snapshot(live[0].message) else []
-            return [live[0].id] if live[0].id in _matching_active_ids(active, held, floor) else []
+            if isinstance(held.content, str):
+                stripped, changed = strip_leading_message_timestamps(held.content)
+                if changed and _stored_identity(live[0]) == row_identity(held.role, stripped, held.tool_call_id, held.tool_calls):
+                    return [live[0].id]
+            return []
         if not live and any(row.visibility is not RowVisibility.ACTIVE for row in named):
             if from_storage and any(row.visibility is RowVisibility.COMPACTION_ARCHIVED for row in named):
                 raise HeldRowRewritten(session_id)
@@ -203,7 +207,10 @@ def _tail_originals(rows: Sequence[_StoredRow], covered_active: list[int], tail:
                 or (m.pre_merge_content is not None
                     and _stored_identity(row) == row_identity(m.role, m.pre_merge_content, m.tool_call_id, m.tool_calls)))
 
-    if merged_away or any(not ids(m) and (m.merged_durable_rows or m.unnamed_durable_rows) for m in tail):
+    tail_window = covered_active[-len(tail):] if tail else []
+    if any(row_id in merged_away for row_id in tail_window) or any(
+        not ids(m) and (m.merged_durable_rows or m.unnamed_durable_rows) for m in tail
+    ):
         width = len(tail)
         while True:
             window = covered_active[-width:]

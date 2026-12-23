@@ -1117,7 +1117,7 @@ def _build_replay_entry(
     ``preserve_timestamp``: only user rows need it (stale-dangerous-confirmation stripper). Falsy fields are
     dropped EXCEPT ``reasoning_content``: DeepSeek/Kimi treat "" as a sentinel; dropping it can 400.
 
-    ``_copy_reasoning_content_for_api`` upgrades that sentinel to a space for strict providers.
+    ``_copy_reasoning_content_for_api`` pads that sentinel to a space for must-echo providers and drops it for strict hosts.
     """
     entry: dict[str, Any] = {"role": role, "content": content}
     # api_content sidecar keeps the request prefix byte-stable — ONLY if this pipeline did not rewrite

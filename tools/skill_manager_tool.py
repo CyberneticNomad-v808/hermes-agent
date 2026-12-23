@@ -251,18 +251,21 @@ def _iter_skill_dirs(root: Path):
             yield skill_md.parent
 
 
-def _read_frontmatter_name(skill_md: Path) -> Optional[str]:
+def _read_frontmatter_name(skill_md: Path, wanted: Optional[str] = None) -> Optional[str]:
     """Read a SKILL.md's frontmatter ``name:`` — the name skills_list displays.
 
     Fail-quiet on unreadable files: the fallback lookup in ``_find_skill``
     must never break the directory-name match, and an unreadable SKILL.md
     simply has no second name to offer. The value is truncated with the
     same ``MAX_NAME_LENGTH`` budget skills_list applies when displaying it.
+    With ``wanted``, a header that cannot declare that name is None without a YAML parse.
     """
     try:
-        from agent.skill_utils import parse_frontmatter
+        from agent.skill_utils import may_declare_name, parse_frontmatter
 
         content = skill_md.read_text(encoding="utf-8-sig", errors="replace")[:4000]
+        if wanted is not None and not may_declare_name(content, wanted):
+            return None
         frontmatter, _ = parse_frontmatter(content)
     except OSError:
         logger.debug("frontmatter read failed for %s", skill_md, exc_info=True)
@@ -299,8 +302,7 @@ def _find_skill(name: str) -> Optional[dict[str, Any]]:
                 "skills dir resolve failed; categorized lookups fall back to the unresolved path",
                 exc_info=True)
             local_root = _skills_dir()
-    display_matches: list[Path] = []
-    seen_display: set = set()
+    scanned: list[Path] = []
     for skills_dir in get_all_skills_dirs():
         if not skills_dir.exists():
             continue
@@ -319,13 +321,19 @@ def _find_skill(name: str) -> Optional[dict[str, Any]]:
                     and resolved.relative_to(local_root).as_posix() == name)  # POSIX form
             ):
                 return {"path": skill_dir}
-            if _read_frontmatter_name(skill_dir / "SKILL.md") == name:
-                key = skill_dir / "SKILL.md"
-                with suppress(Exception):
-                    key = key.resolve()
-                if key not in seen_display:
-                    seen_display.add(key)
-                    display_matches.append(skill_dir)
+            scanned.append(skill_dir)
+    # Frontmatter is read only once no directory matched: one skill_manage call resolves its target
+    # several times, and each lookup used to parse the header of every skill walked before it.
+    display_matches: list[Path] = []
+    seen_display: set = set()
+    for skill_dir in scanned:
+        if _read_frontmatter_name(skill_dir / "SKILL.md", name) == name:
+            key = skill_dir / "SKILL.md"
+            with suppress(Exception):
+                key = key.resolve()
+            if key not in seen_display:
+                seen_display.add(key)
+                display_matches.append(skill_dir)
     if len(display_matches) == 1:
         return {"path": display_matches[0]}
     if display_matches:

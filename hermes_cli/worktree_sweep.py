@@ -354,7 +354,7 @@ def _index_moved(path: str, captured: str) -> Optional[str]:
 
 def archive_then_remove(repo_root: str, path: str, *, reason: str, max_untracked_mb: float,
                         unlock: bool, remote_heads_fn=None, keep_branch: bool = False,
-                        exclude_pids=(), unattended: bool = False,
+                        exclude_pids=(), unattended: bool = False, on_archive=None,
                         ) -> tuple[str, Optional[str], bool, Optional[str]]:
     """Snapshot *path*, then remove it -> ``(archive_ref, kept_branch, removed, why_kept)``.
 
@@ -366,6 +366,7 @@ def archive_then_remove(repo_root: str, path: str, *, reason: str, max_untracked
     survives when it is protected or published on a remote (an open PR may still need it);
     otherwise the archive ref anchors its commits and the local branch is deleted. *unattended* (the sweep)
     also keeps a tree a resumable subagent pinned while the snapshot ran (``pinned_now``).
+    *on_archive* gets the ``Archive`` just made: its ``sha`` names the snapshot itself, the ref only where it is.
     """
     from hermes_cli.worktree_archive import snapshot_worktree
     from hermes_cli.worktree_ops import _git, _git_quiet, release_lsp_clients
@@ -373,6 +374,8 @@ def archive_then_remove(repo_root: str, path: str, *, reason: str, max_untracked
     from hermes_cli._subprocess_compat import workspace_git
     started = time.time()
     arc = snapshot_worktree(repo_root, path, reason=reason, max_untracked_mb=max_untracked_mb)
+    if on_archive is not None:
+        on_archive(arc)
     blocked = removal_blocker(path, skipped=arc.meta.get("skipped_untracked"), gitlinks=True)
     busy = (_in_use_since(path, started, exclude=exclude_pids) or _index_moved(path, arc.staged)
             or (blocked and blocked[1]) or (unattended and pinned_now(path)))

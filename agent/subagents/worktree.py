@@ -159,8 +159,12 @@ def reattach_subagent_worktree(recorded: dict[str, Any]) -> dict[str, str]:
         raise WorktreeUnavailable(f"its worktree cannot be restored: {shortfall_summary(shortfall)} {advice}")
     # A clean finish has no archive. Never guess one from a reused path or a second-resolution clock.
     if recorded.get("pruned") and (ref := recorded.get("archive")):
+        if not (sha := recorded.get("archive_sha")):  # recorded before snapshots were bound: the name proves nothing
+            raise WorktreeUnavailable(
+                f"its record predates archive verification, so {ref} cannot be proven to be its own work. Nothing was "
+                f"run. Inspect it with `hermes worktree restore {ref.rsplit('/', 1)[-1]}` and spawn a new task.")
         try:
-            restore_archive(repo_root, ref, path, require_branch=branch)
+            restore_archive(repo_root, ref, path, require_branch=branch, require_sha=sha)
         except (ArchiveError, OSError, subprocess.SubprocessError) as exc:
             raise WorktreeUnavailable(f"its worktree could not be restored from {ref}: {exc}. {advice}") from exc
         return info
@@ -303,15 +307,16 @@ def _archive_finished_worktree(info: dict[str, str], payload: dict[str, Any]) ->
     if live_process_pids([path], exclude=(os.getpid(),)).get(path):
         logger.info("subagent worktree: a live process works in %s; keeping it", path)
         return payload
+    made: list[Any] = []
     try:
         ref, _kept, removed, why = archive_then_remove(
             info.get("repo_root", "") or path, path, reason="subagent finished",
             max_untracked_mb=settings["archive_max_file_mb"], unlock=False, keep_branch=True,
-            exclude_pids=(os.getpid(),))
+            exclude_pids=(os.getpid(),), on_archive=made.append)
     except (ArchiveError, OSError, subprocess.SubprocessError) as exc:
         logger.warning("subagent worktree: archive failed, keeping %s: %s", path, exc)
         return payload
-    payload["archive"] = ref
+    payload["archive"], payload["archive_sha"] = ref, made[0].sha
     payload["pruned"] = removed
     if removed:
         payload["note"] = (f"Worktree archived to {ref} and removed; branch {info.get('branch')} kept. "

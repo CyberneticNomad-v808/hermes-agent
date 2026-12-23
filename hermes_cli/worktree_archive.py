@@ -396,12 +396,15 @@ def _add_args(repo_root: str, dest: Path, branch: Optional[str], head: str, env)
     return [*base, "--detach", str(dest), head], True
 
 
-def restore_archive(repo_root: str, name: str, target=None, *, require_branch: Optional[str] = None) -> dict:
-    """Recreate an archive. A continuation requires its exact recorded ref, path and branch."""
+def restore_archive(repo_root: str, name: str, target=None, *, require_branch: Optional[str] = None,
+                    require_sha: Optional[str] = None) -> dict:
+    """Recreate an archive. A continuation requires its exact recorded ref, snapshot, path and branch."""
     arc = find_archive(repo_root, name)
     if require_branch is not None:
         if arc is None or arc.ref != name:
             raise ArchiveError("worktree was deleted and no archive matches its recorded ref")
+        if arc.sha != require_sha:  # a ref name is free again once its archive expired or was deleted
+            raise ArchiveError("that ref now holds a different snapshot than the one recorded")
         if (not require_branch or arc.meta.get("branch") != require_branch or not target
                 or os.path.realpath(arc.meta.get("path") or "") != os.path.realpath(target)):
             raise ArchiveError("archive does not match the recorded worktree path and branch")

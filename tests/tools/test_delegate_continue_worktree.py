@@ -5,9 +5,12 @@ child ran, and committed, in the parent's checkout. Only the model is scripted; 
 are the real ones.
 """
 
+import contextlib
 import json
 import os
+import sqlite3
 import subprocess
+import time
 from unittest.mock import patch
 
 import pytest
@@ -158,3 +161,45 @@ def test_a_restore_that_fails_halfway_is_refused_and_can_be_retried(repo, bound_
         assert not os.path.exists(_own_tree(repo, sid)) and len(seen) == 1
         assert "error" not in _continue(parent, sid)
     assert seen[1].rsplit("\n", 1)[0] == seen[0]
+
+
+def _replace_archive(repo, tree, branch):
+    """The child's archive ages out; a reviewer's tree at the same path and branch is archived under the freed name."""
+    from hermes_cli.worktree_archive import prune_expired_archives
+    from hermes_cli.worktree_sweep import archive_then_remove
+    expired = prune_expired_archives(str(repo), 1, now=time.time() + 2 * 86400)
+    kept = _out("for-each-ref", f"refs/heads/{branch}", cwd=repo)
+    _out("worktree", "add", "-q", tree, *([branch] if kept else ["-b", branch]), cwd=repo)
+    with open(os.path.join(tree, "a.txt"), "w") as f:
+        f.write("reviewer")
+    ref = archive_then_remove(str(repo), tree, reason="review", max_untracked_mb=1, unlock=False, keep_branch=True)[0]
+    assert ref == f"refs/hermes/archive/{os.path.basename(tree)}" and expired in ([], [ref])
+
+
+@pytest.mark.parametrize("work", ["true", _COMMITTED, _DIRTY], ids=["no_work", "committed", "dirty"])
+def test_a_replaced_archive_is_never_given_to_the_child(work, repo, bound_session_key):
+    build, seen = _model(work, "cat a.txt")
+    parent = _parent()
+    with patch("run_agent.AIAgent", side_effect=build):
+        sid = _spawn(parent, "A")
+        _replace_archive(repo, _own_tree(repo, sid), f"hermes-subagent/subagent-{sid}")
+        before = _out("for-each-ref", cwd=repo), _out("worktree", "list", cwd=repo)
+        for _ in range(2):
+            assert ("no archive of its last run" if work == "true" else "different snapshot") in _continue(
+                parent, sid).get("error", ""), seen
+        assert before == (_out("for-each-ref", cwd=repo), _out("worktree", "list", cwd=repo)) and len(seen) == 1
+
+
+def test_a_record_without_a_snapshot_id_is_refused_by_name(repo, bound_session_key):
+    from agent.subagents.resumable import _db_path_for
+    build, seen = _model(_DIRTY, "cat a.txt")
+    parent = _parent()
+    with patch("run_agent.AIAgent", side_effect=build):
+        sid = _spawn(parent, "A")
+        with contextlib.closing(sqlite3.connect(_db_path_for(parent).profile_dir / "state.db")) as db, db:
+            assert db.execute("UPDATE resumable_subagents SET record_json = json_remove(record_json, "
+                              "'$.worktree.archive_sha') WHERE subagent_id = ?", (sid,)).rowcount == 1
+        before = _out("for-each-ref", cwd=repo)
+        error = _continue(parent, sid).get("error", "")
+        assert "predates archive verification" in error and f"hermes worktree restore subagent-{sid}" in error
+        assert _out("for-each-ref", cwd=repo) == before and len(seen) == 1

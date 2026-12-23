@@ -90,6 +90,17 @@ def test_wrong_archive_branch_never_runs_the_child(repo, bound_session_key, swit
     assert len(seen) == 1
 
 
+@pytest.mark.parametrize("switch", ["switch -q main", "switch -q --detach main"])
+def test_cleanup_keeps_a_continued_childs_commit_after_switching_away(repo, bound_session_key, switch):
+    _out("switch", "-qc", "feature", cwd=repo)
+    build, seen = _model(_COMMITTED, f"{_GIT} commit -q --allow-empty -m followup && git rev-parse HEAD && git {switch}")
+    parent = _parent()
+    with patch("run_agent.AIAgent", side_effect=build):
+        sid = _spawn(parent, "A")
+        assert "error" not in _continue(parent, sid)
+    assert _out("rev-parse", f"refs/heads/hermes-subagent/subagent-{sid}", cwd=repo).strip() == seen[1].strip()
+
+
 def _drop_archive(repo, tree, branch):
     _out("update-ref", "-d", f"refs/hermes/archive/{os.path.basename(tree)}", cwd=repo)
 

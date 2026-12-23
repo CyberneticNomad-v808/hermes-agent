@@ -145,10 +145,13 @@ def reattach_subagent_worktree(recorded: dict[str, Any]) -> dict[str, str]:
                 and os.path.realpath(resolve_repo_root(path) or "") == os.path.realpath(path)
                 and bool(out(path, *common)) and out(path, *common) == out(repo_root, *common)
                 and out(path, "symbolic-ref", "--short", "-q", "HEAD") == branch
-                and _worktree_lock_is_live(repo_root, path) != "live"
-                and not live_process_pids([path], exclude=(os.getpid(),)))
+                and _worktree_lock_is_live(repo_root, path) != "live")
         if not ours:
             raise WorktreeUnavailable(f"its worktree path {path} is occupied by something else. {advice}")
+        from hermes_cli.worktree_ops import release_lsp_clients
+        release_lsp_clients(path)
+        if live_process_pids([path], exclude=(os.getpid(),)):
+            raise WorktreeUnavailable(f"a process is still running in its worktree {path}. {advice}")
         return info
     if resolve_repo_root(repo_root) is None:
         raise WorktreeUnavailable(f"its repository {repo_root} is gone. {advice}")
@@ -259,6 +262,10 @@ def finalize_subagent_worktree(info: dict[str, str], *, prune: bool = True) -> d
         cwd = info.get("repo_root", "") or path
         try:
             from hermes_cli.worktree_ops import release_lsp_clients, removal_blocked
+            # A clean HEAD on a comparison branch says nothing about the child's own commits.
+            current = _run_git(["symbolic-ref", "-q", "HEAD"], cwd=path, env=probe[1], git=probe[0])
+            if current.returncode or current.stdout.strip() != f"refs/heads/{branch}":
+                return mark_worktree_payload_unproven(payload, "checkout left its recorded branch", unmeasured="commits")
             blocked = removal_blocked(path)  # an embedded repo / private ref dies with the tree
             if blocked:
                 payload["note"] = f"Worktree kept at {path}: {blocked[1]}."
@@ -267,8 +274,10 @@ def finalize_subagent_worktree(info: dict[str, str], *, prune: bool = True) -> d
             removed = _run_git(["worktree", "remove", "--force", path], cwd=cwd)
             if removed.returncode == 0:
                 from hermes_cli._subprocess_compat import workspace_git
-                if (guarded := workspace_git(cwd)) is not None:  # `branch -D` runs configured hooks
-                    _run_git(["branch", "-D", branch], cwd=cwd, env=guarded[1], git=guarded[0])
+                if (guarded := workspace_git(cwd)) is not None:
+                    # A commit made after inspection must keep its ref. Delete only the original base tip.
+                    _run_git(["update-ref", "--no-deref", "-d", f"refs/heads/{branch}", base_commit], cwd=cwd,
+                             env=guarded[1], git=guarded[0])
                 payload["pruned"] = True
                 logger.info("subagent worktree pruned (no work): %s", path)
             else:

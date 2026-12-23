@@ -739,7 +739,7 @@ def last_workspace(parent_agent: Any, sid: str) -> Optional[dict[str, Any]]:
     if worktree and worktree.get("path"):
         from agent.subagents.worktree import reattach_subagent_worktree
         kept = os.path.isdir(worktree["path"]) and not worktree.get("pruned")
-        info = reattach_subagent_worktree(worktree, since=float(record.get("run_started_at") or 0))
+        info = reattach_subagent_worktree(worktree)
         root = os.path.realpath(info["path"])
         inside = isinstance(cwd, str) and os.path.isdir(cwd) and os.path.realpath(cwd).startswith(root + os.sep)
         # A tree that was removed took the child's directory along: only a directory inside it is a place to resume.

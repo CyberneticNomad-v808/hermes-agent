@@ -116,15 +116,14 @@ class WorktreeUnavailable(RuntimeError):
     """A continued child's own worktree cannot be given back; the continue is refused, never run elsewhere."""
 
 
-def reattach_subagent_worktree(recorded: dict[str, Any], *, since: float = 0.0) -> dict[str, str]:
+def reattach_subagent_worktree(recorded: dict[str, Any]) -> dict[str, str]:
     """The isolation worktree a stopped child worked in, for its next run -> creation-side info.
 
     A tree still on disk is reused; an archived one is restored on its own branch, uncommitted edits included; one
     discarded because the child left no work is made again. The record decides, not today's
-    ``delegation.worktree_isolation``: that setting is for new children. *since*: when the child's last run
-    started, so an older run's archive never passes for its latest work. Raises :class:`WorktreeUnavailable`.
+    ``delegation.worktree_isolation``: that setting is for new children. Raises :class:`WorktreeUnavailable`.
     """
-    from hermes_cli.worktree_archive import ArchiveError, list_archives, restore_archive
+    from hermes_cli.worktree_archive import ArchiveError, restore_archive
     from hermes_cli.worktree_ops import _worktree_lock_is_live
     from hermes_cli.worktree_space import shortfall_summary, worktree_space_shortfall
     from hermes_cli.worktree_sweep import live_process_pids
@@ -141,12 +140,13 @@ def reattach_subagent_worktree(recorded: dict[str, Any], *, since: float = 0.0) 
 
     if os.path.lexists(path) and not (os.path.isdir(path) and not os.listdir(path)):
         common = ("rev-parse", "--path-format=absolute", "--git-common-dir")
-        ours = os.path.isdir(path) and os.path.realpath(resolve_repo_root(path) or "") == os.path.realpath(path) \
-            and bool(out(path, *common)) and (not os.path.isdir(repo_root) or out(path, *common) == out(repo_root, *common))
-        if ours and recorded.get("pruned"):  # we removed it, so someone put this tree here since
-            ours = (out(path, "symbolic-ref", "--short", "-q", "HEAD") == branch
-                    and _worktree_lock_is_live(repo_root, path) != "live"
-                    and not live_process_pids([path], exclude=(os.getpid(),)))
+        # A removed checkout that reappeared might be a different owner's tree, or a partial restore.
+        ours = (not recorded.get("pruned") and os.path.isdir(path) and bool(branch)
+                and os.path.realpath(resolve_repo_root(path) or "") == os.path.realpath(path)
+                and bool(out(path, *common)) and out(path, *common) == out(repo_root, *common)
+                and out(path, "symbolic-ref", "--short", "-q", "HEAD") == branch
+                and _worktree_lock_is_live(repo_root, path) != "live"
+                and not live_process_pids([path], exclude=(os.getpid(),)))
         if not ours:
             raise WorktreeUnavailable(f"its worktree path {path} is occupied by something else. {advice}")
         return info
@@ -154,15 +154,12 @@ def reattach_subagent_worktree(recorded: dict[str, Any], *, since: float = 0.0) 
         raise WorktreeUnavailable(f"its repository {repo_root} is gone. {advice}")
     if (shortfall := worktree_space_shortfall(repo_root)) is not None:
         raise WorktreeUnavailable(f"its worktree cannot be restored: {shortfall_summary(shortfall)} {advice}")
-    archives = [a for a in list_archives(repo_root) if a.created >= int(since)
-                and os.path.realpath(a.meta.get("path") or "") == os.path.realpath(path)]
-    if archives:
-        newest = max(archives, key=lambda a: (a.created, a.name))  # one second can hold two: the later has a suffix
+    # A clean finish has no archive. Never guess one from a reused path or a second-resolution clock.
+    if recorded.get("pruned") and (ref := recorded.get("archive")):
         try:
-            restore_archive(repo_root, newest.name, path, require_branch=True)
+            restore_archive(repo_root, ref, path, require_branch=branch)
         except (ArchiveError, OSError, subprocess.SubprocessError) as exc:
-            raise WorktreeUnavailable(f"its worktree could not be restored from {newest.ref}: {exc}. The archive is "
-                                      f"kept. {advice}") from exc
+            raise WorktreeUnavailable(f"its worktree could not be restored from {ref}: {exc}. {advice}") from exc
         return info
     no_work = recorded.get("pruned") and not any(
         recorded.get(k) for k in ("commits", "dirty", "archive", "inspection_failed"))

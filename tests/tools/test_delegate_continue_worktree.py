@@ -78,6 +78,18 @@ def test_a_finished_child_continues_in_its_own_worktree_with_its_work_unchanged(
     assert _out("rev-parse", "main", cwd=repo) == main and (repo / "a.txt").read_text() == "a"
 
 
+@pytest.mark.parametrize("switch", ["switch -c review", "switch --detach"])
+def test_wrong_archive_branch_never_runs_the_child(repo, bound_session_key, switch):
+    build, seen = _model(f"{_COMMITTED} && git {switch} && {_DIRTY}", "echo wrong-tree")
+    parent = _parent()
+    with patch("run_agent.AIAgent", side_effect=build):
+        sid = _spawn(parent, "A")
+        before = _out("for-each-ref", cwd=repo)
+        assert "does not match" in _continue(parent, sid)["error"]
+        assert _out("for-each-ref", cwd=repo) == before
+    assert len(seen) == 1
+
+
 def _drop_archive(repo, tree, branch):
     _out("update-ref", "-d", f"refs/hermes/archive/{os.path.basename(tree)}", cwd=repo)
 

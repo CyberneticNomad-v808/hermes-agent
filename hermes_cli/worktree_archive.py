@@ -396,10 +396,15 @@ def _add_args(repo_root: str, dest: Path, branch: Optional[str], head: str, env)
     return [*base, "--detach", str(dest), head], True
 
 
-def restore_archive(repo_root: str, name: str, target=None, *, require_branch: bool = False) -> dict:
-    """Recreate the archived tree at its original path (or *target*); raises ArchiveError and leaves no partial
-    tree behind. *require_branch* refuses instead of detaching when the archived branch moved or is checked out."""
+def restore_archive(repo_root: str, name: str, target=None, *, require_branch: Optional[str] = None) -> dict:
+    """Recreate an archive. A continuation requires its exact recorded ref, path and branch."""
     arc = find_archive(repo_root, name)
+    if require_branch is not None:
+        if arc is None or arc.ref != name:
+            raise ArchiveError("worktree was deleted and no archive matches its recorded ref")
+        if (not require_branch or arc.meta.get("branch") != require_branch or not target
+                or os.path.realpath(arc.meta.get("path") or "") != os.path.realpath(target)):
+            raise ArchiveError("archive does not match the recorded worktree path and branch")
     if arc is None:
         raise ArchiveError(f"no archive named {name}")
     meta = arc.meta
@@ -422,7 +427,8 @@ def restore_archive(repo_root: str, name: str, target=None, *, require_branch: b
         _write_raw(dest, wenv)  # checkout-index still converted per info/attributes
         _ok(["read-tree", f"{index_commit}^{{tree}}"], dest, wenv)
     except BaseException:  # ours since the add above; a half-written tree would pass for the archived work
-        _run(["worktree", "remove", "--force", str(dest)], repo_root, env)
+        if _run(["worktree", "remove", "--force", str(dest)], repo_root, env).returncode:
+            raise ArchiveError(f"restore failed and cleanup could not remove {dest}; inspect it before retrying")
         raise
     _run(["update-index", "-q", "--refresh"], dest, wenv)
     from hermes_cli.worktree_registry import record_worktree_repo
